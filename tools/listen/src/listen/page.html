@@ -1,0 +1,430 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>A/B listening</title>
+<style>
+:root {
+  --bg: #f6f5f2; --fg: #1d1c1a; --muted: #6a675f; --card: #ffffff; --line: #d9d6cc;
+  --accent: #b4410f; --accent-fg: #ffffff; --btn: #ecebe5; --btn-on: #1d1c1a; --btn-on-fg: #fff;
+  --ok: #1f7a3d;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #141413; --fg: #ecebe6; --muted: #9a978d; --card: #1e1d1b; --line: #36342f;
+    --accent: #f08a4b; --accent-fg: #1a1109; --btn: #2a2926; --btn-on: #ecebe6;
+    --btn-on-fg: #141413; --ok: #5fc47f;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--fg);
+  font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+header {
+  position: sticky; top: 0; z-index: 5; background: var(--bg);
+  border-bottom: 1px solid var(--line); padding: 10px 16px;
+  display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center;
+}
+header h1 { font-size: 1.05rem; margin: 0; flex: 1 1 12rem; }
+main { max-width: 980px; margin: 0 auto; padding: 12px 16px 80px; }
+button, textarea { font: inherit; color: inherit; }
+button {
+  min-height: 48px; min-width: 48px; padding: 8px 16px; border-radius: 10px;
+  border: 1px solid var(--line); background: var(--btn); cursor: pointer;
+  touch-action: manipulation;
+}
+button:disabled { opacity: .45; cursor: default; }
+button:focus-visible, textarea:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+button[aria-pressed="true"] { background: var(--btn-on); color: var(--btn-on-fg); border-color: var(--btn-on); }
+button.clip { flex: 1 1 7rem; font-weight: 600; font-size: 1.05rem; min-height: 56px; }
+button.clip .k { opacity: .55; font-weight: 400; font-size: .8em; margin-right: .4em; }
+button.clip.active { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+button.play { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); min-width: 96px; font-weight: 600; }
+section.set {
+  background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+  padding: 14px; margin: 14px 0; scroll-margin-top: 70px;
+}
+section.set.current { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+section.set h2 { margin: 0 0 2px; font-size: 1.1rem; }
+.note-hint { margin: 0 0 10px; color: var(--muted); }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+.mapping { font-size: .9rem; color: var(--ok); margin: 4px 0; min-height: 1.2em; }
+.time { font-variant-numeric: tabular-nums; color: var(--muted); margin-left: auto; }
+label.chk { display: inline-flex; align-items: center; gap: 8px; min-height: 48px; padding: 0 6px; }
+label.chk input { width: 22px; height: 22px; }
+.spec {
+  position: relative; height: 200px; margin: 8px 0 8px 44px; border-radius: 6px; overflow: hidden;
+  background: #0b0b0d; cursor: pointer; touch-action: manipulation; user-select: none;
+}
+.spec img { width: 100%; height: 100%; display: block; object-fit: fill; image-rendering: auto; pointer-events: none; }
+.spec.blind img { visibility: hidden; }
+.spec.blind::after {
+  content: "spectrogram hidden in blind mode - tap to seek"; position: absolute; inset: 0;
+  display: grid; place-items: center; color: #8b8a85; font-size: .85rem; text-align: center; padding: 8px;
+}
+.head { position: absolute; top: 0; bottom: 0; width: 2px; background: #fff; box-shadow: 0 0 0 1px #000a; pointer-events: none; left: 0; }
+.specwrap { position: relative; }
+.ylab { position: absolute; left: 0; width: 40px; text-align: right; font-size: .72rem; color: var(--muted); transform: translateY(-50%); pointer-events: none; }
+.tlab { display: flex; justify-content: space-between; margin: 0 0 4px 44px; font-size: .72rem; color: var(--muted); }
+.prefs button { flex: 1 1 6rem; }
+textarea {
+  width: 100%; min-height: 72px; padding: 10px; border-radius: 10px; resize: vertical;
+  border: 1px solid var(--line); background: var(--bg);
+}
+.status { color: var(--muted); font-size: .9rem; }
+.err { color: #c0392b; }
+kbd { border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 0 5px; font-size: .8rem; }
+.keys { color: var(--muted); font-size: .85rem; margin: 8px 0 0; }
+@media (max-width: 600px) { .keys { display: none; } .spec { height: 150px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title"></h1>
+  <span class="status" id="status">loading...</span>
+  <button id="blind" aria-pressed="false">Blind</button>
+  <button id="reveal" hidden>Reveal</button>
+  <button id="export">Export notes</button>
+</header>
+<main>
+  <p class="keys"><kbd>1</kbd>-<kbd>9</kbd> switch clip &middot; <kbd>Space</kbd> play/pause &middot;
+    <kbd>&larr;</kbd><kbd>&rarr;</kbd> (or <kbd>&uarr;</kbd><kbd>&darr;</kbd>) previous/next set &middot; <kbd>L</kbd> loop &middot; <kbd>B</kbd> blind</p>
+  <div id="sets"></div>
+</main>
+<script type="application/json" id="build">__BUILD_JSON__</script>
+<script>
+"use strict";
+(() => {
+const B = JSON.parse(document.getElementById("build").textContent);
+const FADE = 0.010;           // clip-to-clip crossfade, seconds
+const EDGE = 0.008;           // fade for start/stop/seek, seconds
+const $ = (s, r = document) => r.querySelector(s);
+const el = (tag, attrs = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") e.className = v; else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v);
+  }
+  for (const c of kids) e.append(c);
+  return e;
+};
+document.title = B.title + " - A/B listening";
+$("#title").textContent = B.title;
+
+// ---------------------------------------------------------------- state (+ localStorage)
+const KEY = "listen:" + B.build_id;
+const nSets = B.sets.length;
+let S = { blind: false, loop: true, order: {}, prefs: {}, notes: {}, revealed: false };
+try { const j = localStorage.getItem(KEY); if (j) S = Object.assign(S, JSON.parse(j)); } catch (e) { /* storage unavailable */ }
+S.order = S.order || {}; S.prefs = S.prefs || {}; S.notes = S.notes || {};
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { /* ignore */ } };
+const identity = n => n.map((_, i) => i);
+const orderOf = si => (S.blind && S.order[si]) ? S.order[si] : identity(B.sets[si].clips);
+const letter = i => String.fromCharCode(65 + i);
+// Identity (labels, roles, gains, source paths) is NOT in this page: it lives in key.js, which is
+// loaded only while not blind, or after Reveal. While blind and unrevealed nothing here knows it.
+const keyOpen = () => !!window.__KEY && (!S.blind || S.revealed);
+const meta = (si, ti) => keyOpen() ? window.__KEY.sets[si].clips[ti] : null;
+const lab = (si, ti) => { const m = meta(si, ti); return m ? m.label : "Clip " + (ti + 1); };
+let keyLoading = null;
+function ensureKey() {
+  if (window.__KEY || keyLoading) return;
+  keyLoading = loadScript("key.js").then(() => { refresh(); }).catch(() => { keyLoading = null; });
+}
+
+let cur = 0;                  // selected set
+const active = B.sets.map(() => 0);   // true clip index per set
+const buffers = {};           // si -> [AudioBuffer]
+let ready = false;
+
+// ---------------------------------------------------------------- loading / decoding
+const isFile = location.protocol === "file:";
+function loadScript(src) {
+  return new Promise((res, rej) => {
+    const s = document.createElement("script"); s.src = src; s.onload = res;
+    s.onerror = () => rej(new Error("cannot load " + src)); document.head.append(s);
+  });
+}
+async function fetchBytes(c) {
+  if (isFile) {
+    if (!c.embed) throw new Error("built with --no-embed: serve this folder over http (listen serve)");
+    await loadScript(c.embed);
+    const bin = atob(window.__A[c.audio]); const u = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+    delete window.__A[c.audio];
+    return u.buffer;
+  }
+  const r = await fetch(c.audio); if (!r.ok) throw new Error(c.audio + ": HTTP " + r.status);
+  return r.arrayBuffer();
+}
+async function decodeAll() {
+  const total = B.sets.reduce((n, s) => n + s.clips.length, 0); let done = 0;
+  const off = new OfflineAudioContext(2, 1, B.sample_rate);  // decoding needs no user gesture
+  for (let si = 0; si < nSets; si++) {
+    buffers[si] = [];
+    for (const c of B.sets[si].clips) {
+      const bytes = await fetchBytes(c);
+      buffers[si].push(await off.decodeAudioData(bytes));
+      $("#status").textContent = "decoding " + (++done) + "/" + total;
+    }
+  }
+}
+
+// ---------------------------------------------------------------- engine
+let ctx = null;
+let voice = null;   // {si, master, sources, gains, t0, off}
+let playing = false, pausedAt = 0;   // pausedAt: position for the current set when not playing
+const dur = si => buffers[si][0].duration;
+function position() {
+  if (!playing) return pausedAt;
+  const d = dur(voice.si), p = voice.off + (ctx.currentTime - voice.t0);
+  return S.loop ? p % d : Math.min(p, d);
+}
+function ensureCtx() {
+  if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: B.sample_rate, latencyHint: "interactive" });
+  if (ctx.state !== "running") ctx.resume();
+  return ctx;
+}
+function killVoice(v) {
+  const t = ctx.currentTime;
+  v.master.gain.cancelScheduledValues(t);
+  v.master.gain.setValueAtTime(v.master.gain.value, t);
+  v.master.gain.linearRampToValueAtTime(0, t + EDGE);
+  for (const s of v.sources) { try { s.stop(t + EDGE + 0.01); } catch (e) { /* ignore */ } }
+  setTimeout(() => v.master.disconnect(), 100);
+}
+function startVoice(si, offset) {
+  ensureCtx();
+  if (voice) killVoice(voice);
+  const when = ctx.currentTime + 0.005;          // all sources share one start time and offset
+  const master = ctx.createGain(); master.gain.setValueAtTime(0, when);
+  master.gain.linearRampToValueAtTime(1, when + EDGE); master.connect(ctx.destination);
+  const sources = [], gains = [];
+  buffers[si].forEach((buf, i) => {
+    const g = ctx.createGain(); g.gain.value = i === active[si] ? 1 : 0; g.connect(master);
+    const s = ctx.createBufferSource(); s.buffer = buf; s.loop = S.loop; s.connect(g);
+    s.start(when, offset % buf.duration); sources.push(s); gains.push(g);
+  });
+  voice = { si, master, sources, gains, t0: when, off: offset };
+  playing = true;
+}
+function play() {
+  if (!ready) return;
+  startVoice(cur, pausedAt >= dur(cur) - 0.01 ? 0 : pausedAt);
+  refresh();
+}
+function pause() {
+  if (!playing) return;
+  pausedAt = position();
+  killVoice(voice); voice = null; playing = false; refresh();
+}
+function toggle() { playing ? pause() : play(); }
+function seek(si, frac) {
+  if (!ready) return;
+  const t = Math.max(0, Math.min(0.999, frac)) * dur(si);
+  if (si !== cur) setCur(si, false);
+  pausedAt = t;
+  if (playing) startVoice(si, t);
+  refresh();
+}
+function selectClip(trueIdx) {
+  active[cur] = trueIdx;
+  if (playing && voice.si === cur) {
+    const t = ctx.currentTime;
+    voice.gains.forEach((g, i) => {
+      g.gain.cancelScheduledValues(t); g.gain.setValueAtTime(g.gain.value, t);
+      g.gain.linearRampToValueAtTime(i === trueIdx ? 1 : 0, t + FADE);
+    });
+  }
+  refresh();
+}
+function setCur(si, scroll = true) {
+  si = Math.max(0, Math.min(nSets - 1, si));
+  if (si === cur) return;
+  const was = playing;
+  if (playing) { killVoice(voice); voice = null; playing = false; }
+  cur = si; pausedAt = 0;
+  if (was && ready) startVoice(cur, 0);
+  refresh();
+  if (scroll) cards[cur].root.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+// ---------------------------------------------------------------- UI
+const fmt = t => Math.floor(t / 60) + ":" + (t % 60).toFixed(1).padStart(4, "0");
+const cards = [];
+function hz(f) { return Math.log(f / B.spec.f_lo) / Math.log(B.spec.f_hi / B.spec.f_lo); }
+
+function buildCard(si) {
+  const set = B.sets[si];
+  const c = { si };
+  c.root = el("section", { class: "set", id: "set-" + si, onclick: () => { if (cur !== si) setCur(si, false); } });
+  c.root.append(el("h2", {}, set.title));
+  if (set.note) c.root.append(el("p", { class: "note-hint" }, set.note));
+  c.btns = el("div", { class: "row clips", role: "group", "aria-label": "clips" });
+  c.mapping = el("div", { class: "mapping" });
+  c.play = el("button", { class: "play", onclick: ev => { ev.stopPropagation(); if (cur !== si) setCur(si, false); toggle(); } }, "Play");
+  c.loop = el("input", { type: "checkbox", onchange: ev => { S.loop = ev.target.checked; save(); if (playing) startVoice(voice.si, position()); refresh(); } });
+  c.time = el("span", { class: "time" }, "0:00.0");
+  c.root.append(c.btns, c.mapping,
+    el("div", { class: "row" }, c.play, el("label", { class: "chk" }, c.loop, "Loop"), c.time));
+  // spectrogram
+  c.spec = el("div", { class: "spec", onclick: ev => {
+    const r = c.spec.getBoundingClientRect(); ev.stopPropagation(); seek(si, (ev.clientX - r.left) / r.width);
+  } });
+  c.img = el("img", { alt: "spectrogram", draggable: "false" });
+  c.head = el("div", { class: "head" });
+  c.spec.append(c.img, c.head);
+  const wrap = el("div", { class: "specwrap" });
+  [8000, 4000, 2000, 1000, 500, 250, 125, 60].forEach(f => {
+    const y = el("div", { class: "ylab" }, f >= 1000 ? (f / 1000) + "k" : String(f));
+    y.style.top = "calc(" + (1 - hz(f)) * 100 + "% )";
+    y.dataset.f = f; wrap.append(y);
+  });
+  wrap.append(c.spec); c.wrap = wrap;
+  c.tlab = el("div", { class: "tlab" }, el("span", {}, "0 s"), el("span", {}, set.duration.toFixed(1) + " s"));
+  c.root.append(wrap, c.tlab);
+  // preference + note
+  c.prefs = el("div", { class: "row prefs", role: "group", "aria-label": "preference" });
+  c.root.append(el("div", { class: "note-hint" }, "Which sounds best?"), c.prefs);
+  c.text = el("textarea", { placeholder: "Notes for this set", "aria-label": "notes for " + set.title });
+  c.text.value = S.notes[set.id] || "";
+  c.text.addEventListener("input", () => { S.notes[set.id] = c.text.value; save(); });
+  c.root.append(c.text);
+  return c;
+}
+
+function renderCard(c) {
+  const si = c.si, set = B.sets[si], ord = orderOf(si);
+  c.root.classList.toggle("current", si === cur);
+  c.btns.replaceChildren(...ord.map((ti, k) => {
+    const label = S.blind ? letter(k) : lab(si, ti);
+    const b = el("button", { class: "clip" + (active[si] === ti ? " active" : ""), "aria-pressed": String(active[si] === ti),
+      disabled: ready ? null : "", onclick: ev => { ev.stopPropagation(); if (cur !== si) setCur(si, false); selectClip(ti); blurSoon(ev.currentTarget); } },
+      el("span", { class: "k" }, k < 9 ? String(k + 1) : ""), label);
+    if (ready === false) b.disabled = true; else b.removeAttribute("disabled");
+    return b;
+  }));
+  c.mapping.textContent = (S.blind && S.revealed)
+    ? ord.map((ti, k) => letter(k) + " = " + lab(si, ti) + (meta(si, ti) ? " (" + meta(si, ti).role + ")" : "")).join("   ") : "";
+  const pl = playing && voice.si === si;
+  c.play.textContent = pl ? "Pause" : "Play"; c.play.disabled = !ready;
+  c.loop.checked = !!S.loop;
+  c.spec.classList.toggle("blind", S.blind);
+  c.img.src = set.clips[active[si]].spec;
+  // preference
+  const pref = S.prefs[set.id];
+  c.prefs.replaceChildren(...ord.map((ti, k) => el("button", { "aria-pressed": String(!!pref && pref.clip === ti),
+    onclick: ev => { ev.stopPropagation(); setPref(si, ti); } }, S.blind ? letter(k) : lab(si, ti))),
+    el("button", { "aria-pressed": String(!!pref && pref.clip === "none"), onclick: ev => { ev.stopPropagation(); setPref(si, "none"); } }, "No difference"));
+}
+function setPref(si, ti) {
+  const id = B.sets[si].id, p = S.prefs[id];
+  if (p && p.clip === ti) delete S.prefs[id]; else S.prefs[id] = { clip: ti, blind: S.blind };
+  save(); renderCard(cards[si]);
+}
+function blurSoon(b) { setTimeout(() => { try { b.blur(); } catch (e) { /* ignore */ } }, 0); }
+
+function refresh() {
+  cards.forEach(renderCard);
+  $("#blind").setAttribute("aria-pressed", String(S.blind));
+  $("#reveal").hidden = !S.blind;
+  $("#reveal").textContent = S.revealed ? "Hide mapping" : "Reveal";
+}
+function tick() {
+  const c = cards[cur];
+  if (playing && !S.loop && position() >= dur(voice.si) - 0.005) { pausedAt = dur(cur); killVoice(voice); voice = null; playing = false; refresh(); }
+  if (ready) {
+    const p = position(), d = dur(cur);
+    c.head.style.left = "calc(" + (p / d * 100) + "% - 1px)";
+    c.time.textContent = fmt(p) + " / " + fmt(d);
+  }
+  requestAnimationFrame(tick);
+}
+
+// ---------------------------------------------------------------- blind mode
+function shuffle(n) {
+  const a = Array.from({ length: n }, (_, i) => i);
+  for (let tries = 0; tries < 20; tries++) {
+    for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+    if (a.some((v, i) => v !== i)) break;
+  }
+  return a;
+}
+function setBlind(on) {
+  S.blind = on; S.revealed = false;
+  if (!on) ensureKey();
+  if (on) B.sets.forEach((s, si) => { S.order[si] = shuffle(s.clips.length); });
+  save(); refresh();
+}
+$("#blind").onclick = () => setBlind(!S.blind);
+$("#reveal").onclick = () => { S.revealed = !S.revealed; if (S.revealed) ensureKey(); save(); refresh(); };
+
+// ---------------------------------------------------------------- export
+$("#export").onclick = () => {
+  const open = keyOpen();   // blind and not revealed: export carries neutral clip ids only
+  const K = open ? window.__KEY : null;
+  const clipId = (s, ti) => s.clips[ti].id;
+  const out = {
+    exported_at: new Date().toISOString(),
+    build: { build_id: B.build_id, title: B.title, built_at: B.built_at, target_lufs: B.target_lufs,
+      sample_rate: B.sample_rate, manifest: K ? K.manifest : undefined },
+    blind_enabled: S.blind,
+    identity_included: open,
+    note_identity: open ? undefined : "clip ids (sN_cM) map to labels/roles in build.json of this build_id",
+    sets: B.sets.map((s, si) => {
+      const p = S.prefs[s.id], ord = S.order[si];
+      const best = p && p.clip !== "none" ? p.clip : null;
+      const kc = K ? K.sets[si].clips : null;
+      return {
+        id: s.id, title: s.title,
+        preference: !p ? null : p.clip === "none" ? "no_difference"
+          : Object.assign({ clip_id: clipId(s, best), clip_index: best, chosen_blind: !!p.blind },
+              p.blind && ord ? { letter: letter(ord.indexOf(best)) } : {},
+              kc ? { label: kc[best].label, role: kc[best].role } : {}),
+        note: S.notes[s.id] || "",
+        blind_mapping: ord ? Object.fromEntries(ord.map((ti, k) => [letter(k), kc ? { clip_id: clipId(s, ti), label: kc[ti].label } : clipId(s, ti)])) : null,
+        clips: s.clips.map((c, ti) => Object.assign({ clip_id: c.id },
+          kc ? { label: kc[ti].label, role: kc[ti].role, gain_db: kc[ti].gain_db, measured_lufs: kc[ti].measured_lufs, source: kc[ti].source } : {})),
+      };
+    }),
+  };
+  const url = URL.createObjectURL(new Blob([JSON.stringify(out, null, 2)], { type: "application/json" }));
+  const a = el("a", { href: url, download: "listen-notes-" + B.build_id + ".json" });
+  document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 2000);
+  window.__lastExport = out;
+};
+
+// ---------------------------------------------------------------- keys
+addEventListener("keydown", ev => {
+  if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  const t = ev.target, typing = t && (t.tagName === "TEXTAREA" || t.tagName === "INPUT" && t.type === "text");
+  if (typing) return;
+  const k = ev.key;
+  if (k === " ") { ev.preventDefault(); if (!ev.repeat) toggle(); }
+  else if (/^[1-9]$/.test(k)) {
+    const ord = orderOf(cur), i = +k - 1; if (i < ord.length) selectClip(ord[i]);
+  }
+  else if (k === "ArrowRight" || k === "ArrowDown") { ev.preventDefault(); setCur(cur + 1); }
+  else if (k === "ArrowLeft" || k === "ArrowUp") { ev.preventDefault(); setCur(cur - 1); }
+  else if (k === "l" || k === "L") { S.loop = !S.loop; save(); if (playing) startVoice(voice.si, position()); refresh(); }
+  else if (k === "b" || k === "B") setBlind(!S.blind);
+});
+addEventListener("keyup", ev => { if (ev.key === " " && !(ev.target.tagName === "TEXTAREA")) ev.preventDefault(); });
+
+// ---------------------------------------------------------------- go
+const host = $("#sets");
+B.sets.forEach((_, si) => { const c = buildCard(si); cards.push(c); host.append(c.root); });
+refresh(); requestAnimationFrame(tick);
+if (!S.blind || S.revealed) ensureKey();
+window.__listen = { state: () => S, ctx: () => ctx, playing: () => playing, position, cur: () => cur, active: () => active.slice(), ready: () => ready };
+decodeAll().then(() => {
+  ready = true; $("#status").textContent = nSets + (nSets === 1 ? " set" : " sets") + " ready"; refresh();
+}).catch(e => { $("#status").textContent = "load failed: " + e.message; $("#status").classList.add("err"); });
+})();
+</script>
+</body>
+</html>

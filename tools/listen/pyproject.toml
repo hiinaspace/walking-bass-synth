@@ -1,0 +1,38 @@
+[project]
+name = "listen"
+version = "0.1.0"
+description = "Build self-contained, level-matched A/B listening pages from audio clips."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT OR Apache-2.0" }
+authors = [{ name = "Hiina", email = "hiina@hiina.space" }]
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "soundfile>=0.12",
+    "pyloudnorm>=0.1.1",
+    "pillow>=10",
+]
+
+[project.scripts]
+listen = "listen.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.6", "playwright>=1.45"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/listen"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
