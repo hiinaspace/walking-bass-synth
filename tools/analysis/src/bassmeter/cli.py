@@ -24,6 +24,10 @@ def _clean(o):
     return o
 
 
+def _fmt(v) -> str:
+    return "n/a" if v is None else f"{v:.1f}"
+
+
 def cmd_measure(a) -> int:
     from .audio_io import load_midi, load_wav
     from .measure import measure
@@ -31,7 +35,7 @@ def cmd_measure(a) -> int:
     from .report import make_report
 
     x, sr = load_wav(a.wav)
-    midi = load_midi(a.midi) if a.midi else None
+    midi = load_midi(a.midi, a.transpose) if a.midi else None
     ref = None
     if a.ref:
         ref, rsr = load_wav(a.ref)
@@ -46,6 +50,7 @@ def cmd_measure(a) -> int:
     m["source"] = dict(
         wav=str(a.wav),
         midi=str(a.midi) if a.midi else None,
+        transpose=a.transpose if a.midi else None,
         ref=str(a.ref) if a.ref else None,
         segmentation="MIDI" if midi else "detected onsets",
     )
@@ -59,7 +64,9 @@ def cmd_measure(a) -> int:
     print(
         f"{a.wav}: {m['duration_s']:.2f} s, {len(notes)} notes, "
         f"{m['clicks']['count']} clicks, finite={m['finite']['all_finite']}, "
-        f"peak {m['level']['peak_dbfs']:.1f} dBFS, DC {m['dc_offset']:.2e}"
+        f"peak {m['level']['peak_dbfs']:.1f} dBFS, "
+        f"true peak {_fmt(m['level']['true_peak_dbfs'])} dBTP, "
+        f"{_fmt(m['level']['integrated_lufs'])} LUFS, DC {m['dc_offset']:.2e}"
     )
     for n in notes:
         if n.get("f0_hz"):
@@ -94,6 +101,13 @@ def main(argv=None) -> int:
     m = sub.add_parser("measure", help="measure a rendered WAV")
     m.add_argument("wav")
     m.add_argument("--midi")
+    m.add_argument(
+        "--transpose",
+        type=int,
+        default=-12,
+        help="semitones from written MIDI note to sounding pitch (default -12: the synth's and "
+        "SWAM's convention, 40 = E1; use 0 for MIDI written at sounding pitch)",
+    )
     m.add_argument("--ref")
     m.add_argument("--out", required=True)
     m.set_defaults(fn=cmd_measure)

@@ -30,6 +30,7 @@ cargo run --release -p walking-bass-render -- --demo cache/demo.wav          # b
 cargo run --release -p walking-bass-render -- --demo-mid cache/demo.mid      # same line as a .mid
 cargo run --release -p walking-bass-render -- in.mid out.wav --sr 48000 --tail 3 \
     --set body=0.5 --set decay=6
+cargo run --release -p walking-bass-render -- old.mid out.wav --set transpose=0   # MIDI at sounding pitch
 cargo run --release -p walking-bass-render -- --list-params
 ```
 
@@ -38,13 +39,24 @@ applied. Put renders in `cache/` (it carries a `CACHEDIR.TAG`, so backups skip i
 
 ## Plugin
 
-- Input: MIDI note on/off with velocity, CC11 (expression scales pluck force), CC64
-  (only with `Pedal (CC64) mode` set: let-ring or force-legato), CC120 (mute), CC123 (release all).
+- Input: MIDI note on/off with velocity, CC64 (sustain; `Pedal (CC64) mode`, default let ring
+  as SWAM: threshold 64, catches a note pressed after its note-off, pedal up with no key held
+  starts the damping; or off, or force legato), CC11 (scales pluck force only with
+  `CC11 depth` > 0; default 0, as SWAM pizzicato), CC120 (mute), CC123 (release all).
+- Pitch: `Transpose` (default -12 st) makes MIDI 40 sound E1 (41.2 Hz), SWAM's convention and
+  the corpus's. Set 0 for MIDI written at sounding pitch (28 = E1).
 - Output: one stereo port (mono signal on both channels).
 - Playing rules: a softer note while a key is held, within `Legato max interval` semitones, is a
   hammer-on (velocity at or above `Hammer-on velocity`) or a slide (below it); releasing the top
-  key with another held is a pull-off; very soft notes are ghost notes; release velocity
-  sets how fast the finger lifts.
+  key with another held is a pull-off; very soft notes are ghost notes. Note-off damps the
+  string at SWAM's measured rate; release velocity changes the lift time only with
+  `Release velocity depth` > 0 (default 0, as SWAM). Default `Velocity curve` 1.7: about 27 dB
+  from velocity 20 to 127.
+- Parameters (16): output gain, body, decay, brightness, pluck position (fraction of the
+  sounding length from the bridge), velocity curve, slide time max, release velocity depth
+  ("Sound" page); legato max interval, legato velocity margin, hammer-on velocity, ghost-note
+  velocity, CC11 depth, pedal mode, transpose, log MIDI ("Playing" page). `Release time max`
+  (`relmax`) was replaced by `Release velocity depth` (`reldepth`): old saved states lose it.
 - Remote-control pages: "Sound" and "Playing".
 
 ### MIDI log
@@ -75,8 +87,12 @@ WBS_CLAP_PATH=$HOME/.clap/walking-bass.clap \
   cargo test -p walking-bass --test clap_host -- --ignored                     # the installed bundle via the C ABI
 ```
 
-`crates/dsp/tests/engine.rs` covers pitch (within 3 cents, E1 to G3 at 44.1, 48 and 96
-kHz), clean release, clicks, slides, ghost notes, determinism and event storms.
+`crates/dsp/tests/engine.rs` covers pitch (within 3 cents, sounding E1 to G3, keys 40 to 67,
+at 44.1, 48 and 96 kHz), clean release, clicks, slides, ghost notes, determinism, event
+storms, that short (20 ms and 5 ms) and retargeted notes never pluck after their note-off,
+and that output is bit-identical for host blocks of 1, 17, 64, 512 samples and one
+whole-buffer block. The interpreter's unit tests cover the rule table, the let-ring pedal
+(threshold 64, late catch, pedal-up damping, notes under a held pedal) and queue overflow.
 `crates/dsp/tests/no_alloc.rs` checks that the engine never allocates after `prepare`.
 `crates/plugin/tests/clap_host.rs` is a minimal CLAP host. It checks the descriptor,
 params, ports, remote controls, state round-trip and the MIDI log, and checks the audio

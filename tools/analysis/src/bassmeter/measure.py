@@ -6,9 +6,15 @@ import numpy as np
 
 from .audio_io import MidiNote, cents, hz_to_midi, midi_to_hz
 from .fileanalysis import detect_clicks, level_stats, ltas
-from .notes import analyze_note, release_time
+from .notes import analyze_note, loudness, release_time
 from .onsets import detect_onsets
 from .track import track_f0
+
+
+def file_loudness(x: np.ndarray, sr: int) -> dict:
+    """Whole-file integrated loudness (BS.1770 via pyloudnorm) and 4x-oversampled true peak."""
+    d = loudness(x, sr, 0.0, len(x) / sr)
+    return dict(integrated_lufs=d.get("integrated_lufs"), true_peak_dbfs=d.get("true_peak_dbfs"))
 
 
 def segment_notes(x: np.ndarray, sr: int, midi: list[MidiNote] | None):
@@ -107,7 +113,7 @@ def measure(
         duration_s=len(xc) / sr,
         finite=dict(all_finite=finite, non_finite_samples=nbad),
         dc_offset=float(np.mean(xc)) if len(xc) else 0.0,
-        level=level_stats(xc, sr),
+        level=level_stats(xc, sr) | file_loudness(xc, sr),
     )
     clicks = detect_clicks(xc, sr)
     m["clicks"] = dict(count=len(clicks), events=clicks)

@@ -12,8 +12,9 @@ Output is commercial-instrument audio: write it under cache/ only, never commit 
 Facts measured with wine 10.0 and yabridge 5.1.0:
 - The first render after loading is silent until SWAM has seen an expression CC (CC11).
   A short throwaway render with CC11 and one note is done first; later renders then work.
-- SWAM sounds one octave below the MIDI note (note 40 = E1, 41.2 Hz). This synth's
-  corpus uses sounding pitch (note 28 = E1), so notes are shifted by --shift (default +12).
+- SWAM sounds one octave below the MIDI note (note 40 = E1, 41.2 Hz). This synth's corpus
+  and its default transpose (-12) use the same convention, so --shift defaults to 0. Use
+  --shift 12 only for MIDI written at sounding pitch (note 28 = E1).
 """
 
 from __future__ import annotations
@@ -92,7 +93,7 @@ def main() -> int:
     ap.add_argument("midi", type=Path)
     ap.add_argument("wav", type=Path)
     ap.add_argument(
-        "--shift", type=int, default=12, help="semitones added to every note"
+        "--shift", type=int, default=0, help="semitones added to every note"
     )
     ap.add_argument(
         "--tail", type=float, default=3.0, help="seconds rendered after the last event"
@@ -150,9 +151,8 @@ def main() -> int:
         return 1
     a.wav.parent.mkdir(parents=True, exist_ok=True)
     sf.write(a.wav, audio, a.sr, subtype="FLOAT")
-    print(
-        f"{a.wav}  {len(audio) / a.sr:.2f}s  peak {peak:.3f}  mode {swam.get_parameter_text(P_PLAY_MODE)}"
-    )
+    mode = swam.get_parameter_text(P_PLAY_MODE)
+    print(f"{a.wav}  {len(audio) / a.sr:.2f}s  peak {peak:.3f}  mode {mode}")
     return 0
 
 

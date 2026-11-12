@@ -7,7 +7,7 @@ against synthetic signals with known ground truth: run `bassmeter selftest` and 
 
 ```
 uv run --project tools/analysis bassmeter selftest [--out DIR]
-uv run --project tools/analysis bassmeter measure render.wav [--midi in.mid] [--ref ref.wav] --out DIR
+uv run --project tools/analysis bassmeter measure render.wav [--midi in.mid [--transpose -12]] [--ref ref.wav] --out DIR
 uv run --project tools/analysis bassmeter compare DIR_A/metrics.json DIR_B/metrics.json
 ```
 
@@ -20,7 +20,8 @@ rewrites `SELFTEST.md`.
 Writes `DIR/metrics.json` and `DIR/report.png`; prints a one-line-per-note summary.
 
 * Segmentation: with `--midi`, MIDI onsets snapped to a detected audio onset within -30..+150 ms
-  (the audio onset delay is recorded as `onset_delay_ms`); the nominal pitch is the MIDI pitch.
+  (the audio onset delay is recorded as `onset_delay_ms`); the nominal pitch is the MIDI note
+  plus `--transpose` (default -12, the corpus convention: written 40 sounds E1).
   Without MIDI, detected onsets, and the nominal pitch is the nearest 12-TET note to the
   measured f0 (so `f0_cents_error` is then only a deviation from the nearest semitone).
 * Per note: `f0_hz`, `f0_cents_error`, `inharmonicity_B` (joint fit of f_n = n f0 sqrt(1+B n^2)
@@ -31,7 +32,8 @@ Writes `DIR/metrics.json` and `DIR/report.png`; prints a one-line-per-note summa
   MIDI `release_20db_ms` / `release_40db_ms` after note-off.
 * Whole file: `ltas` (1/6-octave centres 30 Hz-8 kHz, band power in dB re full scale, silent
   frames excluded), `dc_offset`, `finite` (NaN/Inf count; analysis continues with them zeroed),
-  `clicks` (times), `level` statistics, `f0_track` (10 ms hop, Hz and cents) and `slides`
+  `clicks` (times), `level` statistics (with whole-file `integrated_lufs` and 4x-oversampled
+  `true_peak_dbfs`), `f0_track` (10 ms hop, Hz and cents) and `slides`
   (intervals where f0 moves faster than 300 cents/s). The f0 track is blanked from 30 ms before
   to 80 ms after each onset, where a pluck makes the heterodyne phase meaningless.
 * `--ref`: ref is level-matched (RMS over active frames) and aligned at the first onset.

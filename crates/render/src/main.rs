@@ -155,25 +155,26 @@ fn read_smf(bytes: &[u8]) -> Result<Vec<Timed>, String> {
 
 /// Built-in demo: two bars of walking bass in F at 120 bpm, 480 ppq.
 /// Rows are (tick, key, velocity 0..127, note-on?) ; note-off velocity is release velocity.
+/// Keys are written as SWAM reads them (40 = E1), played with the default transpose of -12.
 /// Bar 1: F A C, D hammered on from C, Eb staccato, ghost D.
 /// Bar 2: Bb sliding up to D, F, E, then F.
 const DEMO_PPQ: u16 = 480;
 const DEMO_TEMPO_US: u32 = 500_000;
 #[rustfmt::skip]
 const DEMO: &[(u32, u8, u8, bool)] = &[
-    (0,    29, 100, true),  (440,  29, 64, false),   // F1
-    (480,  33, 90,  true),  (910,  33, 64, false),   // A1
-    (960,  36, 99,  true),                           // C2 ...
-    (1200, 38, 64,  true),                           // ... D2 hammered on (softer, over held C2)
-    (1250, 36, 64,  false), (1420, 38, 64, false),   // release C2 (background), then D2
-    (1440, 39, 92,  true),  (1530, 39, 127, false),  // Eb2 staccato, fast release
-    (1680, 38, 10,  true),  (1760, 38, 64, false),   // ghost note
-    (1920, 34, 102, true),                           // Bb1 ...
-    (2300, 38, 15,  true),                           // ... very soft legato = slide up to D2
-    (2480, 34, 64,  false), (2860, 38, 64, false),
-    (2880, 41, 95,  true),  (3320, 41, 64, false),   // F2
-    (3360, 40, 88,  true),  (3800, 40, 64, false),   // E2
-    (3840, 29, 108, true),  (4760, 29, 40, false),   // F1, slow release
+    (0,    41, 100, true),  (440,  41, 64, false),   // F1
+    (480,  45, 90,  true),  (910,  45, 64, false),   // A1
+    (960,  48, 99,  true),                           // C2 ...
+    (1200, 50, 64,  true),                           // ... D2 hammered on (softer, over held C2)
+    (1250, 48, 64,  false), (1420, 50, 64, false),   // release C2 (background), then D2
+    (1440, 51, 92,  true),  (1530, 51, 127, false),  // Eb2 staccato, fast release
+    (1680, 50, 10,  true),  (1760, 50, 64, false),   // ghost note
+    (1920, 46, 102, true),                           // Bb1 ...
+    (2300, 50, 15,  true),                           // ... very soft legato = slide up to D2
+    (2480, 46, 64,  false), (2860, 50, 64, false),
+    (2880, 53, 95,  true),  (3320, 53, 64, false),   // F2
+    (3360, 52, 88,  true),  (3800, 52, 64, false),   // E2
+    (3840, 41, 108, true),  (4760, 41, 40, false),   // F1, slow release
 ];
 
 fn demo_events() -> Vec<Timed> {

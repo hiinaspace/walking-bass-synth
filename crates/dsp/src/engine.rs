@@ -16,7 +16,7 @@ pub enum Param {
     Decay,
     /// T60 at 2 kHz, seconds.
     Brightness,
-    /// Pluck position, fraction of string length from the bridge.
+    /// Pluck position, fraction of the current sounding length from the bridge.
     PluckPos,
     /// Semitones.
     LegatoMaxSemis,
@@ -26,8 +26,8 @@ pub enum Param {
     HammerVel,
     /// Seconds.
     SlideTimeMax,
-    /// Seconds.
-    ReleaseTimeMax,
+    /// 0..1: how much release velocity changes the lift time (0 = ignored, as SWAM).
+    ReleaseVelDepth,
     /// Exponent.
     VelocityCurve,
     /// 0 = off, 1 = let ring, 2 = force legato.
@@ -38,10 +38,12 @@ pub enum Param {
     GhostVel,
     /// Seconds from left-hand stop to pluck.
     PluckDelay,
+    /// Semitones from MIDI key to sounding note, integer -24..=12 (default -12: key 40 = E1).
+    Transpose,
 }
 
 impl Param {
-    pub const ALL: [Param; 15] = [
+    pub const ALL: [Param; 16] = [
         Param::GainDb,
         Param::BodyAmount,
         Param::Decay,
@@ -51,12 +53,13 @@ impl Param {
         Param::LegatoVelMargin,
         Param::HammerVel,
         Param::SlideTimeMax,
-        Param::ReleaseTimeMax,
+        Param::ReleaseVelDepth,
         Param::VelocityCurve,
         Param::PedalMode,
         Param::Cc11Depth,
         Param::GhostVel,
         Param::PluckDelay,
+        Param::Transpose,
     ];
 
     pub fn name(self) -> &'static str {
@@ -70,12 +73,13 @@ impl Param {
             Param::LegatoVelMargin => "legato_vel_margin",
             Param::HammerVel => "hammer_vel",
             Param::SlideTimeMax => "slide_time_max",
-            Param::ReleaseTimeMax => "release_time_max",
+            Param::ReleaseVelDepth => "release_vel_depth",
             Param::VelocityCurve => "velocity_curve",
             Param::PedalMode => "pedal_mode",
             Param::Cc11Depth => "cc11_depth",
             Param::GhostVel => "ghost_vel",
             Param::PluckDelay => "pluck_delay",
+            Param::Transpose => "transpose",
         }
     }
 
@@ -92,6 +96,9 @@ pub const DEFAULT_BODY: f64 = 0.8;
 const MAX_PENDING: usize = 1024;
 const SMOOTH_S: f64 = 0.02;
 const DC_HZ: f64 = 5.0;
+/// Fixed output level at 0 dB gain: puts a default-settings walking line near -17 LUFS
+/// integrated with its true peak under -1 dBFS (below the limiter knee).
+const OUTPUT_TRIM: f64 = 2.818_382_931_264_454; // +9.0 dB
 /// Soft limiter: linear below the knee, asymptotic to 1.0 above it.
 const KNEE: f64 = 0.8;
 
@@ -251,15 +258,13 @@ impl<C: StringCore + Tunable> Engine<C> {
                 ip.slide_max_s = v as f32;
                 ip.slide_min_s = ip.slide_min_s.min(ip.slide_max_s);
             }
-            Param::ReleaseTimeMax => {
-                ip.lift_max_s = v as f32;
-                ip.lift_min_s = ip.lift_min_s.min(ip.lift_max_s);
-            }
+            Param::ReleaseVelDepth => ip.release_vel_depth = v as f32,
             Param::VelocityCurve => ip.velocity_curve = v as f32,
             Param::PedalMode => ip.pedal_mode = PedalMode::from_index(v.round().max(0.0) as u32),
             Param::Cc11Depth => ip.cc11_depth = v as f32,
             Param::GhostVel => ip.ghost_vel = v as f32,
             Param::PluckDelay => ip.pluck_delay_s = v as f32,
+            Param::Transpose => ip.transpose = v.round().clamp(-24.0, 12.0) as i32,
         }
         self.interp.set_params(ip);
     }
@@ -277,14 +282,21 @@ impl<C: StringCore + Tunable> Engine<C> {
         }
     }
 
+    /// Interpret one event and apply at once every gesture it makes due, so one sample's
+    /// events never pile up in the interpreter's queue.
     #[inline]
     fn apply_event(&mut self, ev: MidiEvent) {
         self.interp.handle(self.now, ev);
         self.next_due = self.interp.next_due();
+        self.apply_due();
     }
 
     /// Render `out.len()` mono samples, applying queued events at their offsets.
     /// Events with offsets past the end of the block are applied at its last sample.
+    ///
+    /// Same-sample order: gestures scheduled earlier that fall due at this sample first, then
+    /// the events in the order they were queued, each followed by the gestures it makes due.
+    /// The output depends only on the absolute event times, not on how the host splits blocks.
     pub fn process(&mut self, out: &mut [f32]) {
         let n = out.len();
         let mut ev_i = 0;
@@ -294,12 +306,12 @@ impl<C: StringCore + Tunable> Engine<C> {
             return;
         }
         for (i, o) in out.iter_mut().enumerate() {
+            self.apply_due();
             while ev_i < self.n_pending && (self.pending[ev_i].0 as usize <= i || i + 1 == n) {
                 let ev = self.pending[ev_i].1;
                 self.apply_event(ev);
                 ev_i += 1;
             }
-            self.apply_due();
 
             let s = self.core.tick();
             self.body_amt += (self.body_target - self.body_amt) * self.smooth_k;
@@ -310,7 +322,7 @@ impl<C: StringCore + Tunable> Engine<C> {
             self.dc_x1 = b;
             self.dc_y1 = if y.abs() < 1e-30 { 0.0 } else { y };
             self.gain += (self.gain_target - self.gain) * self.smooth_k;
-            let mut v = soft_limit(y * self.gain);
+            let mut v = soft_limit(y * OUTPUT_TRIM * self.gain);
             if !v.is_finite() {
                 // Never expected; keep the output bounded if it happens.
                 self.resets += 1;

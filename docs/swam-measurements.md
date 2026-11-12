@@ -1,6 +1,6 @@
 # What SWAM Double Bass does (measured from outside)
 
-SWAM Double Bass 3.0.1 in pizzicato mode is the owner's reference for sound and response. These are black-box measurements of its output on this repo's test MIDI (`corpus/midi/`), rendered with `tools/swam/render.py` at default settings with reverb and early reflections off. No SWAM audio is committed.
+SWAM Double Bass 3.0.1 in pizzicato mode is the owner's reference for sound and response. These are black-box measurements of its output on this repo's test MIDI (`corpus/midi/`), rendered with `tools/swam/render.py` at default settings (`--shift 0`; the corpus is written in SWAM's convention) with reverb and early reflections off. No SWAM audio is committed.
 
 Not measured yet: legato, slide and hammer-on rules (`grid_legato`), string and position choice, the owner's own preset (these are factory defaults).
 
@@ -40,9 +40,13 @@ The pedal means "let ring".
 - Pedal up with no key held: damping starts then, at the note-off rate.
 - With the pedal held through a walking line, each new note is plucked normally and replaces the previous one.
 
-## Consequences for this synth
+## Consequences for this synth (implemented)
 
 - `pedal_mode` defaults to let-ring.
-- Release velocity and CC11 may still be used here, but SWAM's feel does not depend on them.
-- The velocity curve default should be near exponent 1.7 with little or no brightness change.
-- The plugin needs an octave setting whose default matches SWAM (MIDI 40 = E1).
+- Release velocity and CC11 may still be used here (`release_vel_depth`, `cc11_depth`), but both
+  default to 0, since SWAM's feel does not depend on them.
+- The velocity curve default is exponent 1.7, with a pluck width that barely changes with force.
+  This synth measures 26-27 dB from velocity 20 to 127 on grid_single (SWAM: 25-28 dB).
+- `transpose` defaults to -12, so MIDI 40 = E1 as in SWAM, and the corpus is written that way.
+- Note-off damping on grid_release, 50 to 300 ms after note-off: this synth about 70 dB/s on A1
+  and 96 dB/s on D2 (SWAM: 69 and 108).

@@ -154,21 +154,24 @@ fn cstr(a: &[c_char]) -> String {
         .into_owned()
 }
 
-/// The scripted performance: (absolute sample, event). Includes a hammer-on, a CC11 and a
-/// pedal CC (ignored by default), sample-accurate offsets inside blocks.
+/// The scripted performance: (absolute sample, event). Keys in the default convention
+/// (40 = E1). Includes a hammer-on, a CC11 (ignored by default) and the sustain pedal
+/// (let ring by default: down, a note released under it, up), sample-accurate offsets
+/// inside blocks.
 fn script() -> Vec<(u64, Ev)> {
     let s = |t: f64| (t * SR) as u64 + 37; // deliberately not block-aligned
     vec![
-        (s(0.0), note(true, 0, 29, 0.8)),
-        (s(0.45), note(false, 0, 29, 0.5)),
+        (s(0.0), note(true, 0, 41, 0.8)),
+        (s(0.45), note(false, 0, 41, 0.5)),
         (s(0.5), midi(0, [0xB0, 11, 100])),
         (s(0.5), midi(0, [0xB0, 64, 127])),
-        (s(0.5), note(true, 0, 33, 0.75)),
-        (s(0.75), note(true, 0, 35, 0.45)), // hammer-on over held A1
-        (s(0.95), note(false, 0, 33, 0.5)),
-        (s(0.96), note(false, 0, 35, 1.0)),
-        (s(1.0), midi(0, [0x90, 40, 90])), // raw MIDI note-on
-        (s(1.4), midi(0, [0x80, 40, 64])),
+        (s(0.5), note(true, 0, 45, 0.75)),
+        (s(0.75), note(true, 0, 47, 0.45)), // hammer-on over held A1
+        (s(0.95), note(false, 0, 45, 0.5)),
+        (s(0.96), note(false, 0, 47, 1.0)),
+        (s(1.0), midi(0, [0x90, 52, 90])), // raw MIDI note-on
+        (s(1.2), midi(0, [0xB0, 64, 0])),
+        (s(1.4), midi(0, [0x80, 52, 64])),
     ]
 }
 
@@ -429,10 +432,10 @@ fn check_log(dir: &Path) {
         "log {}: {ons} note_on, {offs} note_off, {ccs} cc",
         files[0].path().display()
     );
-    assert_eq!((ons, offs, ccs), (4, 4, 2), "{text}");
+    assert_eq!((ons, offs, ccs), (4, 4, 3), "{text}");
     // Sample times are absolute and sample-accurate.
     assert!(
-        text.contains("\"key\":29,\"velocity\":0.8,\"sample\":37,"),
+        text.contains("\"key\":41,\"velocity\":0.8,\"sample\":37,"),
         "{text}"
     );
 }

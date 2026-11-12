@@ -1,7 +1,9 @@
 """Walking-bass lines written out as explicit note lists, with seeded humanisation.
 
-Pitches are MIDI numbers (E1 = 28 ... C3 = 48). A bar is a list of `N(beat, dur, pitch)`
-with beat and dur in quarter notes inside the bar. Plain walking bars are four quarter notes.
+Pitches are written MIDI numbers in SWAM's convention, one octave above sounding pitch
+(E1 = 40 ... C3 = 60; the synth's default `transpose` of -12 plays 40 as E1). A bar is a list
+of `N(beat, dur, pitch)` with beat and dur in quarter notes inside the bar. Plain walking bars
+are four quarter notes.
 """
 
 from __future__ import annotations
@@ -36,34 +38,34 @@ T = 1 / 3  # triplet eighth
 
 # --- 12-bar F blues, two choruses (chords in CHORDS_BLUES, two beats per slash chord) -----------
 BLUES_1 = [
-    q(29, 33, 36, 35),  # 1  F7
-    q(34, 38, 41, 40),  # 2  Bb7
-    bar(N(0, 1, 41), N(1, 1, 39), N(2, L, 36), N(2 + L, S, 36, "g"), N(3, 1, 37)),  # 3 F7, ghost
-    q(36, 39, 41, 45),  # 4  Cm7 F7
-    q(46, 44, 41, 38),  # 5  Bb7
-    q(35, 38, 41, 42),  # 6  Bo7
-    bar(N(0, 1, 41), N(1, L, 39), N(1 + L, S, 38), N(2, 1, 36), N(3, 1, 34)),  # 7 F7, skip
-    q(33, 36, 38, 42),  # 8  Am7b5 D7
-    q(43, 41, 38, 35),  # 9  Gm7
-    q(36, 40, 43, 42),  # 10 C7
-    q(41, 45, 38, 42),  # 11 F7 D7
-    q(43, 38, 36, 40),  # 12 Gm7 C7
+    q(41, 45, 48, 47),  # 1  F7
+    q(46, 50, 53, 52),  # 2  Bb7
+    bar(N(0, 1, 53), N(1, 1, 51), N(2, L, 48), N(2 + L, S, 48, "g"), N(3, 1, 49)),  # 3 F7, ghost
+    q(48, 51, 53, 57),  # 4  Cm7 F7
+    q(58, 56, 53, 50),  # 5  Bb7
+    q(47, 50, 53, 54),  # 6  Bo7
+    bar(N(0, 1, 53), N(1, L, 51), N(1 + L, S, 50), N(2, 1, 48), N(3, 1, 46)),  # 7 F7, skip
+    q(45, 48, 50, 54),  # 8  Am7b5 D7
+    q(55, 53, 50, 47),  # 9  Gm7
+    q(48, 52, 55, 54),  # 10 C7
+    q(53, 57, 50, 54),  # 11 F7 D7
+    q(55, 50, 48, 52),  # 12 Gm7 C7
 ]
 BLUES_2 = [
-    q(41, 45, 48, 47),  # 1
-    q(46, 44, 41, 40),  # 2
-    q(41, 38, 36, 35),  # 3
-    q(36, 43, 41, 33),  # 4
-    q(34, 38, 41, 44),  # 5
-    q(47, 44, 41, 40),  # 6
-    bar(N(0, 1, 41), N(1, 1, 45), N(2, L, 36), N(2 + L, S, 36, "g"), N(3, 1, 34)),  # 7 ghost
-    q(33, 36, 38, 42),  # 8
-    bar(N(0, 1, 43), N(1, L, 41), N(1 + L, S, 40), N(2, 1, 38), N(3, 1, 37)),  # 9 skip
-    bar(N(0, 1, 36), N(1, T, 40), N(1 + T, T, 43), N(1 + 2 * T, T, 46), N(2, 1, 43), N(3, 1, 42)),
-    q(41, 45, 38, 42),  # 11 (triplet is in bar 10)
-    q(43, 38, 36, 34),  # 12
+    q(53, 57, 60, 59),  # 1
+    q(58, 56, 53, 52),  # 2
+    q(53, 50, 48, 47),  # 3
+    q(48, 55, 53, 45),  # 4
+    q(46, 50, 53, 56),  # 5
+    q(59, 56, 53, 52),  # 6
+    bar(N(0, 1, 53), N(1, 1, 57), N(2, L, 48), N(2 + L, S, 48, "g"), N(3, 1, 46)),  # 7 ghost
+    q(45, 48, 50, 54),  # 8
+    bar(N(0, 1, 55), N(1, L, 53), N(1 + L, S, 52), N(2, 1, 50), N(3, 1, 49)),  # 9 skip
+    bar(N(0, 1, 48), N(1, T, 52), N(1 + T, T, 55), N(1 + 2 * T, T, 58), N(2, 1, 55), N(3, 1, 54)),
+    q(53, 57, 50, 54),  # 11 (triplet is in bar 10)
+    q(55, 50, 48, 46),  # 12
 ]
-BLUES_TAG = [bar(N(0, 4, 29))]
+BLUES_TAG = [bar(N(0, 4, 41))]
 
 # chord per half-bar: (pitch classes allowed on the strong beat, label)
 F7, BB7, CM7, BO7 = {5, 9, 0, 3}, {10, 2, 5, 8}, {0, 3, 7, 10}, {11, 2, 5, 8}
@@ -76,14 +78,14 @@ CHORDS_BLUES = [
 
 # --- Rhythm changes A section, Bb (two beats per chord) ------------------------------------
 RH_A = [
-    q(34, 38, 31, 35),  # 1 Bb  G7
-    q(36, 39, 41, 39),  # 2 Cm7 F7
-    q(38, 41, 31, 35),  # 3 Dm7 G7
-    bar(N(0, 1, 36), N(1, 1, 43), N(2, L, 41), N(2 + L, S, 41, "g"), N(3, 1, 40)),  # 4 Cm7 F7
-    q(41, 44, 34, 38),  # 5 Fm7 Bb7
-    q(39, 43, 40, 43),  # 6 Eb  Edim7
-    bar(N(0, 1, 41), N(1, L, 38), N(1 + L, S, 36), N(2, 1, 31), N(3, 1, 35)),  # 7 Bb/F G7, skip
-    q(36, 39, 41, 33),  # 8 Cm7 F7
+    q(46, 50, 43, 47),  # 1 Bb  G7
+    q(48, 51, 53, 51),  # 2 Cm7 F7
+    q(50, 53, 43, 47),  # 3 Dm7 G7
+    bar(N(0, 1, 48), N(1, 1, 55), N(2, L, 53), N(2 + L, S, 53, "g"), N(3, 1, 52)),  # 4 Cm7 F7
+    q(53, 56, 46, 50),  # 5 Fm7 Bb7
+    q(51, 55, 52, 55),  # 6 Eb  Edim7
+    bar(N(0, 1, 53), N(1, L, 50), N(1 + L, S, 48), N(2, 1, 43), N(3, 1, 47)),  # 7 Bb/F G7, skip
+    q(48, 51, 53, 45),  # 8 Cm7 F7
 ]
 BB, G7_, DM7, FM7, BB7_, EB, EDIM = (
     {10, 2, 5, 9},
@@ -102,10 +104,10 @@ CHORDS_RH = [
 # --- Ballad in two (F), half notes. Slides are marked by an overlap into the next note --------
 HALF = 2.0
 BALLAD = [
-    (29, 36), (38, 33), (31, 38), (36, 31), (41, 36), (34, 41),
-    (33, 40), (38, 33), (43, 38), (36, 40), (29, 36),
+    (41, 48), (50, 45), (43, 50), (48, 43), (53, 48), (46, 53),
+    (45, 52), (50, 45), (55, 50), (48, 52), (41, 48),
 ]  # fmt: skip
-BALLAD_END = 29
+BALLAD_END = 41
 # (bar index, which half note) -> overlap into the next note in ms (a slide, wide interval)
 BALLAD_SLIDES = {(3, 1): 100, (7, 1): 100, (9, 1): 110}
 CHORDS_BALLAD = [
@@ -191,7 +193,7 @@ def walk_blues(bpm: int, seed: int) -> list[Ev]:
 
 
 def walk_rhythm(bpm: int, seed: int) -> list[Ev]:
-    notes = flatten(RH_A + [bar(N(0, 4, 34))], start_bar=1)
+    notes = flatten(RH_A + [bar(N(0, 4, 46))], start_bar=1)
     return to_events(humanise(notes, bpm, seed))
 
 

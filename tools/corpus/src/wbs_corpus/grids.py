@@ -9,7 +9,9 @@ from __future__ import annotations
 from .smf import Ev, cc, note_off, note_on
 
 TEMPO_US = 480_000  # 1 tick == 1 ms at 480 PPQ
-E1, A1, D2, G2, C3, G3 = 28, 33, 38, 43, 48, 55
+# Written MIDI numbers, SWAM's convention: one octave above sounding pitch (40 sounds E1).
+E1, A1, D2, G2, C3, G3 = 40, 45, 50, 55, 60, 67
+B1, E2 = 47, 52
 LEAD_IN = 1000
 OFF_VEL = 64  # default release velocity where the file is not about release velocity
 
@@ -63,7 +65,7 @@ SECOND_VELS = (30, 60, 90, 120)
 def grid_legato() -> list[Ev]:
     """Pairs: first note velocity 90, held 600 ms. Part 1: the second note-on arrives 60 ms before
     the first note-off (overlap). Part 2: it arrives 30 ms after it (detached). Second note is held
-    600 ms. Pairs whose second note falls below E1 (MIDI 28) are skipped."""
+    600 ms. Pairs whose second note falls below E1 (written 40) are skipped."""
     s = Seq()
     t = LEAD_IN
     for overlap_ms in (60, -30):  # negative = gap
@@ -111,7 +113,7 @@ def grid_pedal() -> list[Ev]:
     t += 3000
     # 2. A four-note legato-ish walk (quarters at 500 ms) with the pedal down throughout.
     s.cc(t, 64, 127)
-    for i, n in enumerate((A1, 35, 38, 40)):  # A1, B1, D2, E2
+    for i, n in enumerate((A1, B1, D2, E2)):
         s.note(t + 100 + i * 500, n, 80, 450)
     s.cc(t + 100 + 4 * 500 + 600, 64, 0)
     t += 5000

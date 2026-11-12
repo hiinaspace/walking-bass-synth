@@ -36,7 +36,15 @@ pub const MIN_F0: f64 = 30.0;
 const HAMMER_TIME_S: f64 = 0.005;
 const HAMMER_AMP: f64 = 0.03;
 const HAMMER_WIDTH_S: f64 = 0.003;
-const LIFT_RATE_DB_S: f64 = 1200.0;
+/// Extra damping once the finger has lifted, dB/s at [`LIFT_REF_HZ`]; it grows as
+/// f0^[`LIFT_RATE_EXP`] up to [`LIFT_RATE_MAX_DB_S`]. Fitted to SWAM's note-off on A1 and D2
+/// (docs/swam-measurements.md); higher notes are not measured yet.
+const LIFT_RATE_DB_S: f64 = 50.0;
+const LIFT_REF_HZ: f64 = 55.0;
+const LIFT_RATE_EXP: f64 = 1.5;
+const LIFT_RATE_MAX_DB_S: f64 = 300.0;
+/// How fast a re-stopped finger (pedal catching a released note) ends the lift damping.
+const CATCH_RELEASE_S: f64 = 0.005;
 const MUTE_RATE_DB_S: f64 = 3000.0;
 const DAMP_SMOOTH_S: f64 = 0.002;
 const CATCH_GAIN: f64 = 0.2;
@@ -45,6 +53,9 @@ const RINGING: f64 = 1e-3;
 const SILENT: f64 = 1e-6;
 const ENV_RELEASE_S: f64 = 0.05;
 const PLUCK_AMP: f64 = 0.45;
+/// Pluck pulse width at zero force, and how much full force narrows it.
+const PLUCK_WIDTH_S: f64 = 0.0007;
+const PLUCK_WIDTH_FORCE: f64 = 0.2;
 
 /// A raised-cosine displacement pulse minus a delayed copy of itself (a pluck-position comb).
 /// Zero-mean, starts and ends with zero slope, so it never clicks and adds no DC.
@@ -157,6 +168,8 @@ pub struct Waveguide {
     ghost_rate: f64,
     pass_gain: f64,
     lifting: bool,
+    /// The plucking hand rests on the string (`Mute`); only a new pluck ends it.
+    muted: bool,
 
     pluck: Pulse,
     hammer: Pulse,
@@ -204,6 +217,7 @@ impl Waveguide {
             ghost_rate: 0.0,
             pass_gain: 1.0,
             lifting: false,
+            muted: false,
             pluck: Pulse::default(),
             hammer: Pulse::default(),
             thump: Pulse::default(),
@@ -363,6 +377,7 @@ impl StringCore for Waveguide {
         self.damp_cur = 0.0;
         self.ghost_rate = 0.0;
         self.lifting = false;
+        self.muted = false;
         self.pluck = Pulse::default();
         self.hammer = Pulse::default();
         self.thump = Pulse::default();
@@ -418,6 +433,12 @@ impl StringCore for Waveguide {
                     self.glide_n = 0;
                     self.update_tuning();
                 }
+                // The finger is down again: a lift in progress stops damping (a sustain
+                // pedal catching a released note). A mute stays until the next pluck.
+                if self.lifting && !self.muted {
+                    self.lifting = false;
+                    self.set_damp_target(0.0, CATCH_RELEASE_S);
+                }
             }
             Gesture::Pluck {
                 force, pos, angle, ..
@@ -451,9 +472,11 @@ impl StringCore for Waveguide {
                 }
                 // Lift/mute damping ends: the finger is on the string again.
                 self.lifting = false;
+                self.muted = false;
                 self.set_damp_target(0.0, 0.0);
-                // Brighter (narrower pulse) with force; ghost notes are duller.
-                let mut width_s = 0.0016 - 0.0012 * force.powf(0.6);
+                // Slightly brighter (narrower pulse) with force, as SWAM: brightness barely
+                // moves with velocity. Ghost notes are duller.
+                let mut width_s = PLUCK_WIDTH_S * (1.0 - PLUCK_WIDTH_FORCE * force.powf(0.6));
                 width_s *= 1.0 - 0.3 * angle;
                 if self.ghost_rate > 0.0 {
                     width_s *= 1.5;
@@ -470,7 +493,8 @@ impl StringCore for Waveguide {
                     0.05
                 };
                 self.lifting = true;
-                self.set_damp_target(LIFT_RATE_DB_S, t);
+                let rate = LIFT_RATE_DB_S * (self.f0 / LIFT_REF_HZ).powf(LIFT_RATE_EXP);
+                self.set_damp_target(rate.min(LIFT_RATE_MAX_DB_S), t);
                 if !self.silent && self.env > RINGING {
                     let speed = (0.015 / t.max(0.001)).min(1.0);
                     let amp = 0.02 * speed * self.env.min(0.5) / 0.5;
@@ -484,6 +508,7 @@ impl StringCore for Waveguide {
                     0.01
                 };
                 self.lifting = true;
+                self.muted = true;
                 self.set_damp_target(MUTE_RATE_DB_S, t);
             }
         }

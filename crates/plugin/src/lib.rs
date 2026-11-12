@@ -44,8 +44,8 @@ pub struct WalkingBassParams {
     pub hammer_vel: FloatParam,
     #[id = "slidemax"]
     pub slide_max: FloatParam,
-    #[id = "relmax"]
-    pub release_max: FloatParam,
+    #[id = "reldepth"]
+    pub release_depth: FloatParam,
     #[id = "velcurve"]
     pub velocity_curve: FloatParam,
     #[id = "ghost"]
@@ -54,8 +54,18 @@ pub struct WalkingBassParams {
     pub cc11_depth: FloatParam,
     #[id = "pedal"]
     pub pedal_mode: EnumParam<PedalModeParam>,
+    #[id = "transpose"]
+    pub transpose: IntParam,
     #[id = "logmidi"]
     pub log_midi: BoolParam,
+}
+
+fn pedal_param(m: dsp::PedalMode) -> PedalModeParam {
+    match m {
+        dsp::PedalMode::Off => PedalModeParam::Off,
+        dsp::PedalMode::LetRing => PedalModeParam::LetRing,
+        dsp::PedalMode::ForceLegato => PedalModeParam::ForceLegato,
+    }
 }
 
 fn percent(p: FloatParam) -> FloatParam {
@@ -151,7 +161,11 @@ impl Default for WalkingBassParams {
                 FloatRange::Linear { min: 0.0, max: 1.0 },
             )),
             slide_max: millis("Slide time max", ip.slide_max_s * 1000.0, 30.0, 1000.0),
-            release_max: millis("Release time max", ip.lift_max_s * 1000.0, 15.0, 1000.0),
+            release_depth: percent(FloatParam::new(
+                "Release velocity depth",
+                ip.release_vel_depth,
+                FloatRange::Linear { min: 0.0, max: 1.0 },
+            )),
             velocity_curve: FloatParam::new(
                 "Velocity curve",
                 ip.velocity_curve,
@@ -172,7 +186,13 @@ impl Default for WalkingBassParams {
                 ip.cc11_depth,
                 FloatRange::Linear { min: 0.0, max: 1.0 },
             )),
-            pedal_mode: EnumParam::new("Pedal (CC64) mode", PedalModeParam::Off),
+            pedal_mode: EnumParam::new("Pedal (CC64) mode", pedal_param(ip.pedal_mode)),
+            transpose: IntParam::new(
+                "Transpose",
+                ip.transpose,
+                IntRange::Linear { min: -24, max: 12 },
+            )
+            .with_unit(" st"),
             log_midi: BoolParam::new("Log MIDI", true),
         }
     }
@@ -231,7 +251,7 @@ impl WalkingBass {
             (Param::LegatoVelMargin, p.legato_margin.value() as f64),
             (Param::HammerVel, p.hammer_vel.value() as f64),
             (Param::SlideTimeMax, p.slide_max.value() as f64 / 1000.0),
-            (Param::ReleaseTimeMax, p.release_max.value() as f64 / 1000.0),
+            (Param::ReleaseVelDepth, p.release_depth.value() as f64),
             (Param::VelocityCurve, p.velocity_curve.value() as f64),
             (Param::GhostVel, p.ghost_vel.value() as f64),
             (Param::Cc11Depth, p.cc11_depth.value() as f64),
@@ -243,6 +263,7 @@ impl WalkingBass {
                     PedalModeParam::ForceLegato => 2.0,
                 },
             ),
+            (Param::Transpose, p.transpose.value() as f64),
         ];
         for (param, v) in values {
             let i = param_index(param);
@@ -457,7 +478,7 @@ impl ClapPlugin for WalkingBass {
                 page.add_param(&p.pluck_pos);
                 page.add_param(&p.velocity_curve);
                 page.add_param(&p.slide_max);
-                page.add_param(&p.release_max);
+                page.add_param(&p.release_depth);
             });
             section.add_page("Playing", |page| {
                 page.add_param(&p.legato_max);
@@ -466,6 +487,7 @@ impl ClapPlugin for WalkingBass {
                 page.add_param(&p.ghost_vel);
                 page.add_param(&p.cc11_depth);
                 page.add_param(&p.pedal_mode);
+                page.add_param(&p.transpose);
                 page.add_param(&p.log_midi);
             });
         });

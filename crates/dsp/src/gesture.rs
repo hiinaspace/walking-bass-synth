@@ -20,8 +20,9 @@ pub enum Gesture {
     /// leaves (this is how a walking-bass note ends).
     Lift { string: u8, time_s: f32 },
     /// Right hand: pluck. `force` 0..1 (maps to newtons inside the core), `pos` is the
-    /// pluck point as a fraction of string length from the bridge, `angle` 0 = parallel
-    /// to the board, 1 = straight into it.
+    /// pluck point as a fraction of the current sounding length (bridge to stopping finger)
+    /// from the bridge, so a stopped note is never plucked behind the finger. `angle`
+    /// 0 = parallel to the board, 1 = straight into it.
     Pluck {
         string: u8,
         force: f32,

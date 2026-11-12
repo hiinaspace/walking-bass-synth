@@ -37,8 +37,9 @@ pub enum Gesture {
     /// leaves (this is how a walking-bass note ends).
     Lift { string: u8, time_s: f32 },
     /// Right hand: pluck. `force` 0..1 (maps to newtons inside the core), `pos` is the
-    /// pluck point as a fraction of string length from the bridge, `angle` 0 = parallel
-    /// to the board, 1 = straight into it.
+    /// pluck point as a fraction of the current sounding length (bridge to stopping finger)
+    /// from the bridge, so a stopped note is never plucked behind the finger. `angle`
+    /// 0 = parallel to the board, 1 = straight into it.
     Pluck { string: u8, force: f32, pos: f32, angle: f32 },
     /// Right hand: rest the plucking finger on the string to stop it.
     Mute { string: u8, time_s: f32 },
@@ -53,7 +54,9 @@ pub trait StringCore {
 }
 ```
 
-String numbering: 0 = E1 (41.20 Hz), 1 = A1, 2 = D2, 3 = G2. Round 1 uses string 0 only, so every MIDI note is `semis = note - 28` on the E string (notes below E1 clamp). Automatic string and position choice comes later and lives entirely in the interpreter.
+String numbering: 0 = E1 (41.20 Hz), 1 = A1, 2 = D2, 3 = G2. Round 1 uses string 0 only, so every MIDI key is `semis = key + transpose - 28` on the E string (notes below E1 clamp to the open string). Automatic string and position choice comes later and lives entirely in the interpreter.
+
+`transpose` (semitones, integer, -24..+12) defaults to -12: MIDI 40 sounds E1, as SWAM Double Bass does and as the owner's left hand expects (`docs/swam-measurements.md`). The corpus in `corpus/midi/` is written in that convention (written 40 = E1).
 
 ## Interpreter (`dsp::interp`)
 
@@ -65,19 +68,37 @@ Round 1 rules (deliberately few; constants are parameters, not literals):
 
 | Situation | Gestures |
 |---|---|
-| Note on, nothing held | `Stop{glide 0}` then `Pluck{force from velocity}` |
+| Note on, nothing held | `Stop{glide 0}` then, `pluck_delay_s` later, `Pluck{force = velocity^velocity_curve}` |
 | Note on while another is held, interval ≤ `legato_max_semis` and velocity below the held note's by `legato_vel_margin` | `Stop{glide from velocity}` and no pluck (slide or hammer-on) |
 | Note on while another is held, otherwise | `Stop{glide 0}` then `Pluck` |
 | Note off, another key still held | `Stop` back to the held note (pull-off) |
-| Note off, nothing held | `Lift{time from release velocity: fast release = short}` |
-| CC64 | Ignored unless `pedal_mode` says otherwise (off / let ring / force legato). Default off, because the same pedal drives the piano. |
-| CC11 | Scales pluck force for following notes |
+| Note off, nothing held | `Lift{lift_s}`; release velocity changes the time only if `release_vel_depth` > 0 (default 0) |
+| Note off, nothing held, pedal down (let ring) | nothing: the note rings with its natural decay |
+| CC64 down (≥ 64) while a released note is being damped, nothing held (let ring) | `Stop` at the same place: the damping stops, the note rings on |
+| CC64 up, nothing held, a note was let ring | `Lift{lift_s}` |
+| CC64 in the other modes | off: ignored; force legato: while down, every note over a held key is legato |
+| CC11 | Scales pluck force of following notes by `1 - cc11_depth (1 - cc11)`; `cc11_depth` defaults to 0 |
+| CC120 / CC123 | `Mute` and clear everything / `Lift` and cancel any pending pluck |
+
+`pedal_mode` defaults to **let ring**, measured from SWAM Double Bass, the owner's reference (`docs/swam-measurements.md`, "Sustain pedal"): pedal down at note-off keeps the note ringing; pressed after note-off (SWAM was measured 30 ms after) it catches what is left of the damped note; pedal up with no key held starts the damping; new notes under a held pedal pluck normally and replace the old one. An earlier default of off assumed the pedal had to stay free for a layered piano; the owner's reference says otherwise. Off and force legato stay as options.
+
+Defaults that follow SWAM's measurements: release velocity and CC11 have no effect (`release_vel_depth = 0`, `cc11_depth = 0`); `velocity_curve = 1.7`, about 27 dB from velocity 20 to 127 with little brightness change; note-off damping about 3 dB in the first 50 ms, then roughly 70 dB/s on A1 and 100 dB/s on D2 (the core's lift damping grows with f0).
+
+### Scheduling
+
+A pluck is due `pluck_delay_s` after its note-on (2 ms by default). Every scheduled pluck carries an owner, the generation of the note that scheduled it. When that note stops being the sounding note before its pluck is due (its key is released, or a legato note retargets the finger), the pluck is played at once, ahead of the gesture that made it obsolete: a short note still sounds, and no pluck ever lands after its note-off or at another note's pitch. A new plucked note cancels the pending pluck instead. CC120 and CC123 cancel it.
+
+Same-sample order inside `Engine::process`: first the gestures scheduled earlier that fall due at this sample, then the events in the order they were queued, each followed at once by the gestures it makes due. The queue (16 entries) therefore only ever holds the pending pluck plus one event's immediate gestures. If it ever overflows, plucks are evicted first, then stops; a `Lift` or `Mute` is only ever replaced by a newer one. The output depends only on absolute event times, so any host block partition gives bit-identical audio (tested with blocks of 1, 17, 64, 512 samples and one whole-buffer block).
 
 Any randomness must be seeded and deterministic so renders are reproducible.
 
 ## Body (`dsp::body`)
 
 Round 1: a handful of fixed resonators (air mode near 65 Hz, top mode near 115 Hz, a few broad ones above) so the bare string does not sound like a guitar. Round 5 replaces the coefficients with a fitted bank. Use a resonator form that stays accurate at 40–100 Hz in floating point (state-variable/TPT or coupled form in `f64`), not direct-form biquads in `f32`.
+
+## Output level
+
+At 0 dB output gain the engine applies a fixed trim (+9 dB) so that `corpus/midi/walk_blues_F_120.mid` at default settings peaks at -2.0 dBFS (true peak -2.0 dBTP), just under the soft limiter's knee (0.8, -1.9 dBFS), at -24.6 LUFS integrated. The placeholder pluck is very peaky (peak-to-loudness ratio about 22 dB), so -17 LUFS cannot be reached without the limiter or a change of tone. Velocity-127 notes (grids) reach the limiter's shoulder; that is its job.
 
 ## Real-time rules for `dsp` and `plugin`
 

@@ -23,8 +23,9 @@ class MidiNote:
     vel_off: int
 
 
-def load_midi(path) -> list[MidiNote]:
-    """Note list (seconds, tempo-aware) from a MIDI file, sorted by onset."""
+def load_midi(path, transpose: int = 0) -> list[MidiNote]:
+    """Note list (seconds, tempo-aware) from a MIDI file, sorted by onset. `pitch` is the
+    sounding pitch: the written note plus `transpose` semitones."""
     import mido
 
     mid = mido.MidiFile(str(path))
@@ -34,7 +35,7 @@ def load_midi(path) -> list[MidiNote]:
     for msg in mid:  # iterating a MidiFile yields merged messages with delta time in seconds
         t += msg.time
         if msg.type == "note_on" and msg.velocity > 0:
-            n = MidiNote(msg.note, t, None, msg.velocity, 0)
+            n = MidiNote(msg.note + transpose, t, None, msg.velocity, 0)
             open_notes.setdefault((msg.channel, msg.note), []).append(n)
             notes.append(n)
         elif msg.type in ("note_off", "note_on"):
