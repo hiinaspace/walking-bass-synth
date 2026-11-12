@@ -1,0 +1,370 @@
+//! The engine the plugin and the render tool both run: interpreter -> string core -> body.
+
+use crate::body::Body;
+use crate::gesture::{OPEN_HZ, StringCore};
+use crate::interp::{InterpParams, Interpreter, MidiEvent, PedalMode};
+use crate::waveguide::{CoreParam, Tunable, Waveguide};
+
+/// Every engine parameter, addressable by enum (plugin) or by name (`render --set`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Param {
+    /// Output gain in dB.
+    GainDb,
+    /// Body amount 0..1.
+    BodyAmount,
+    /// T60 at the fundamental, seconds.
+    Decay,
+    /// T60 at 2 kHz, seconds.
+    Brightness,
+    /// Pluck position, fraction of string length from the bridge.
+    PluckPos,
+    /// Semitones.
+    LegatoMaxSemis,
+    /// Velocity 0..1.
+    LegatoVelMargin,
+    /// Velocity 0..1 at or above which a legato note is a hammer-on.
+    HammerVel,
+    /// Seconds.
+    SlideTimeMax,
+    /// Seconds.
+    ReleaseTimeMax,
+    /// Exponent.
+    VelocityCurve,
+    /// 0 = off, 1 = let ring, 2 = force legato.
+    PedalMode,
+    /// 0..1.
+    Cc11Depth,
+    /// Velocity 0..1 below which a plucked note is a ghost note.
+    GhostVel,
+    /// Seconds from left-hand stop to pluck.
+    PluckDelay,
+}
+
+impl Param {
+    pub const ALL: [Param; 15] = [
+        Param::GainDb,
+        Param::BodyAmount,
+        Param::Decay,
+        Param::Brightness,
+        Param::PluckPos,
+        Param::LegatoMaxSemis,
+        Param::LegatoVelMargin,
+        Param::HammerVel,
+        Param::SlideTimeMax,
+        Param::ReleaseTimeMax,
+        Param::VelocityCurve,
+        Param::PedalMode,
+        Param::Cc11Depth,
+        Param::GhostVel,
+        Param::PluckDelay,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Param::GainDb => "gain_db",
+            Param::BodyAmount => "body",
+            Param::Decay => "decay",
+            Param::Brightness => "brightness",
+            Param::PluckPos => "pluck_pos",
+            Param::LegatoMaxSemis => "legato_max_semis",
+            Param::LegatoVelMargin => "legato_vel_margin",
+            Param::HammerVel => "hammer_vel",
+            Param::SlideTimeMax => "slide_time_max",
+            Param::ReleaseTimeMax => "release_time_max",
+            Param::VelocityCurve => "velocity_curve",
+            Param::PedalMode => "pedal_mode",
+            Param::Cc11Depth => "cc11_depth",
+            Param::GhostVel => "ghost_vel",
+            Param::PluckDelay => "pluck_delay",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Param> {
+        Param::ALL.into_iter().find(|p| p.name() == s)
+    }
+}
+
+/// Defaults for the parameters that live in the engine itself.
+pub const DEFAULT_DECAY_S: f64 = 3.5;
+pub const DEFAULT_BRIGHTNESS_S: f64 = 0.35;
+pub const DEFAULT_BODY: f64 = 0.8;
+
+const MAX_PENDING: usize = 1024;
+const SMOOTH_S: f64 = 0.02;
+const DC_HZ: f64 = 5.0;
+/// Soft limiter: linear below the knee, asymptotic to 1.0 above it.
+const KNEE: f64 = 0.8;
+
+/// Interpreter + string core + body. No allocation after [`Engine::prepare`].
+pub struct Engine<C: StringCore + Tunable = Waveguide> {
+    interp: Interpreter,
+    core: C,
+    body: Body,
+    sample_rate: f64,
+    now: u64,
+    next_due: Option<u64>,
+    pending: [(u32, MidiEvent); MAX_PENDING],
+    n_pending: usize,
+    dropped_events: u64,
+    gain_target: f64,
+    gain: f64,
+    body_target: f64,
+    body_amt: f64,
+    smooth_k: f64,
+    dc_r: f64,
+    dc_x1: f64,
+    dc_y1: f64,
+    resets: u64,
+}
+
+impl Default for Engine<Waveguide> {
+    fn default() -> Self {
+        Self::new(Waveguide::new())
+    }
+}
+
+impl<C: StringCore + Tunable> Engine<C> {
+    pub fn new(core: C) -> Self {
+        Self {
+            interp: Interpreter::default(),
+            core,
+            body: Body::default(),
+            sample_rate: 0.0,
+            now: 0,
+            next_due: None,
+            pending: [(
+                0,
+                MidiEvent::Cc {
+                    channel: 0,
+                    cc: 0,
+                    value: 0.0,
+                },
+            ); MAX_PENDING],
+            n_pending: 0,
+            dropped_events: 0,
+            gain_target: 1.0,
+            gain: 1.0,
+            body_target: DEFAULT_BODY,
+            body_amt: DEFAULT_BODY,
+            smooth_k: 0.0,
+            dc_r: 0.0,
+            dc_x1: 0.0,
+            dc_y1: 0.0,
+            resets: 0,
+        }
+    }
+
+    /// Allocate and size everything for `sample_rate`. Must be called before `process`.
+    pub fn prepare(&mut self, sample_rate: f64) {
+        self.sample_rate = sample_rate;
+        self.interp.prepare(sample_rate);
+        self.core.prepare(sample_rate, OPEN_HZ[0]);
+        self.core.set_core_param(CoreParam::Decay, DEFAULT_DECAY_S);
+        self.core
+            .set_core_param(CoreParam::Brightness, DEFAULT_BRIGHTNESS_S);
+        self.body.prepare(sample_rate);
+        self.smooth_k = 1.0 - (-1.0 / (SMOOTH_S * sample_rate)).exp();
+        self.dc_r = (-std::f64::consts::TAU * DC_HZ / sample_rate).exp();
+        self.reset();
+    }
+
+    /// Clear all sounding state (keeps parameters).
+    pub fn reset(&mut self) {
+        self.interp.reset();
+        self.core.reset();
+        self.body.reset();
+        self.now = 0;
+        self.next_due = None;
+        self.n_pending = 0;
+        self.gain = self.gain_target;
+        self.body_amt = self.body_target;
+        self.body.set_amount(self.body_amt);
+        self.dc_x1 = 0.0;
+        self.dc_y1 = 0.0;
+    }
+
+    pub fn sample_rate(&self) -> f64 {
+        self.sample_rate
+    }
+
+    pub fn interp(&self) -> &Interpreter {
+        &self.interp
+    }
+
+    pub fn core(&self) -> &C {
+        &self.core
+    }
+
+    /// Events dropped because more than 1024 arrived in one block.
+    pub fn dropped_events(&self) -> u64 {
+        self.dropped_events
+    }
+
+    /// Times the engine had to reset itself after a non-finite sample (should stay 0).
+    pub fn nan_resets(&self) -> u64 {
+        self.resets
+    }
+
+    /// Queue an event at `sample_offset` within the next `process` block.
+    pub fn handle_event(&mut self, sample_offset: u32, ev: MidiEvent) {
+        if self.n_pending == MAX_PENDING {
+            self.dropped_events += 1;
+            return;
+        }
+        // Keep the pending list ordered by offset (stable: equal offsets stay in order).
+        let mut i = self.n_pending;
+        while i > 0 && self.pending[i - 1].0 > sample_offset {
+            self.pending[i] = self.pending[i - 1];
+            i -= 1;
+        }
+        self.pending[i] = (sample_offset, ev);
+        self.n_pending += 1;
+    }
+
+    pub fn set_param(&mut self, p: Param, v: f64) {
+        if !v.is_finite() {
+            return;
+        }
+        let mut ip: InterpParams = *self.interp.params();
+        match p {
+            Param::GainDb => {
+                self.gain_target = 10f64.powf(v.clamp(-60.0, 12.0) / 20.0);
+                return;
+            }
+            Param::BodyAmount => {
+                self.body_target = v.clamp(0.0, 1.0);
+                return;
+            }
+            Param::Decay => {
+                self.core.set_core_param(CoreParam::Decay, v);
+                return;
+            }
+            Param::Brightness => {
+                self.core.set_core_param(CoreParam::Brightness, v);
+                return;
+            }
+            Param::PluckPos => ip.pluck_pos = v as f32,
+            Param::LegatoMaxSemis => ip.legato_max_semis = v as f32,
+            Param::LegatoVelMargin => ip.legato_vel_margin = v as f32,
+            Param::HammerVel => ip.hammer_vel = v as f32,
+            Param::SlideTimeMax => {
+                ip.slide_max_s = v as f32;
+                ip.slide_min_s = ip.slide_min_s.min(ip.slide_max_s);
+            }
+            Param::ReleaseTimeMax => {
+                ip.lift_max_s = v as f32;
+                ip.lift_min_s = ip.lift_min_s.min(ip.lift_max_s);
+            }
+            Param::VelocityCurve => ip.velocity_curve = v as f32,
+            Param::PedalMode => ip.pedal_mode = PedalMode::from_index(v.round().max(0.0) as u32),
+            Param::Cc11Depth => ip.cc11_depth = v as f32,
+            Param::GhostVel => ip.ghost_vel = v as f32,
+            Param::PluckDelay => ip.pluck_delay_s = v as f32,
+        }
+        self.interp.set_params(ip);
+    }
+
+    #[inline]
+    fn apply_due(&mut self) {
+        while let Some(due) = self.next_due {
+            if due > self.now {
+                break;
+            }
+            if let Some(g) = self.interp.pop_due(self.now) {
+                self.core.gesture(&g);
+            }
+            self.next_due = self.interp.next_due();
+        }
+    }
+
+    #[inline]
+    fn apply_event(&mut self, ev: MidiEvent) {
+        self.interp.handle(self.now, ev);
+        self.next_due = self.interp.next_due();
+    }
+
+    /// Render `out.len()` mono samples, applying queued events at their offsets.
+    /// Events with offsets past the end of the block are applied at its last sample.
+    pub fn process(&mut self, out: &mut [f32]) {
+        let n = out.len();
+        let mut ev_i = 0;
+        if self.sample_rate <= 0.0 {
+            out.fill(0.0);
+            self.n_pending = 0;
+            return;
+        }
+        for (i, o) in out.iter_mut().enumerate() {
+            while ev_i < self.n_pending && (self.pending[ev_i].0 as usize <= i || i + 1 == n) {
+                let ev = self.pending[ev_i].1;
+                self.apply_event(ev);
+                ev_i += 1;
+            }
+            self.apply_due();
+
+            let s = self.core.tick();
+            self.body_amt += (self.body_target - self.body_amt) * self.smooth_k;
+            self.body.set_amount(self.body_amt);
+            let b = self.body.tick(s);
+            // DC blocker.
+            let y = b - self.dc_x1 + self.dc_r * self.dc_y1;
+            self.dc_x1 = b;
+            self.dc_y1 = if y.abs() < 1e-30 { 0.0 } else { y };
+            self.gain += (self.gain_target - self.gain) * self.smooth_k;
+            let mut v = soft_limit(y * self.gain);
+            if !v.is_finite() {
+                // Never expected; keep the output bounded if it happens.
+                self.resets += 1;
+                self.core.reset();
+                self.body.reset();
+                self.dc_x1 = 0.0;
+                self.dc_y1 = 0.0;
+                v = 0.0;
+            }
+            *o = v as f32;
+            self.now += 1;
+        }
+        if n == 0 {
+            // Zero-length block: still apply the events so nothing is lost.
+            for k in 0..self.n_pending {
+                let ev = self.pending[k].1;
+                self.apply_event(ev);
+            }
+        }
+        self.n_pending = 0;
+    }
+}
+
+/// Linear below [`KNEE`], smooth (C1) tanh shoulder above it, bounded by 1.0.
+#[inline]
+pub fn soft_limit(x: f64) -> f64 {
+    let a = x.abs();
+    if a <= KNEE {
+        x
+    } else {
+        let room = 1.0 - KNEE;
+        let y = KNEE + room * ((a - KNEE) / room).tanh();
+        y.copysign(x)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limiter_is_bounded_and_continuous() {
+        assert_eq!(soft_limit(0.5), 0.5);
+        assert!(soft_limit(1e9) <= 1.0 && soft_limit(1e9) > 0.99);
+        assert!(soft_limit(f64::INFINITY) <= 1.0);
+        assert!(soft_limit(-1e9) >= -1.0);
+        let e = 1e-9;
+        assert!((soft_limit(KNEE + e) - soft_limit(KNEE - e)).abs() < 1e-8);
+    }
+
+    #[test]
+    fn param_names_round_trip() {
+        for p in Param::ALL {
+            assert_eq!(Param::from_name(p.name()), Some(p));
+        }
+    }
+}

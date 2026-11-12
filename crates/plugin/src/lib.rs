@@ -1,0 +1,475 @@
+//! Walking Bass: thin CLAP wrapper around `dsp::Engine`. Parameters, sample-accurate event
+//! translation and the MIDI logger; no DSP of its own.
+
+use std::num::NonZeroU32;
+use std::sync::Arc;
+
+use dsp::{Engine, MidiEvent, Param};
+use nice_plug::midi::{Channel, Key};
+use nice_plug::prelude::*;
+
+pub mod logger;
+use logger::{Kind, MidiLogger, Record};
+
+/// Engine sub-block: parameters are re-read at most this often.
+const SUB_BLOCK: usize = 64;
+
+#[derive(Enum, Debug, PartialEq, Eq, Clone, Copy)]
+pub enum PedalModeParam {
+    #[name = "Off"]
+    Off,
+    #[name = "Let ring"]
+    LetRing,
+    #[name = "Force legato"]
+    ForceLegato,
+}
+
+#[derive(Params)]
+pub struct WalkingBassParams {
+    #[id = "gain"]
+    pub gain: FloatParam,
+    #[id = "body"]
+    pub body: FloatParam,
+    #[id = "decay"]
+    pub decay: FloatParam,
+    #[id = "bright"]
+    pub brightness: FloatParam,
+    #[id = "pluckpos"]
+    pub pluck_pos: FloatParam,
+    #[id = "legmax"]
+    pub legato_max: IntParam,
+    #[id = "legmarg"]
+    pub legato_margin: FloatParam,
+    #[id = "hammer"]
+    pub hammer_vel: FloatParam,
+    #[id = "slidemax"]
+    pub slide_max: FloatParam,
+    #[id = "relmax"]
+    pub release_max: FloatParam,
+    #[id = "velcurve"]
+    pub velocity_curve: FloatParam,
+    #[id = "ghost"]
+    pub ghost_vel: FloatParam,
+    #[id = "cc11"]
+    pub cc11_depth: FloatParam,
+    #[id = "pedal"]
+    pub pedal_mode: EnumParam<PedalModeParam>,
+    #[id = "logmidi"]
+    pub log_midi: BoolParam,
+}
+
+fn percent(p: FloatParam) -> FloatParam {
+    p.with_unit(" %")
+        .with_value_to_string(formatters::v2s_f32_percentage(0))
+        .with_string_to_value(formatters::s2v_f32_percentage())
+}
+
+fn seconds(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
+    FloatParam::new(
+        name,
+        default,
+        FloatRange::Skewed {
+            min,
+            max,
+            factor: FloatRange::skew_factor(-1.5),
+        },
+    )
+    .with_smoother(SmoothingStyle::Logarithmic(50.0))
+    .with_unit(" s")
+    .with_value_to_string(formatters::v2s_f32_rounded(2))
+}
+
+fn millis(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
+    FloatParam::new(
+        name,
+        default,
+        FloatRange::Skewed {
+            min,
+            max,
+            factor: FloatRange::skew_factor(-1.0),
+        },
+    )
+    .with_unit(" ms")
+    .with_value_to_string(formatters::v2s_f32_rounded(0))
+}
+
+impl Default for WalkingBassParams {
+    fn default() -> Self {
+        let ip = dsp::InterpParams::default();
+        Self {
+            gain: FloatParam::new(
+                "Output gain",
+                0.0,
+                FloatRange::Linear {
+                    min: -36.0,
+                    max: 12.0,
+                },
+            )
+            .with_smoother(SmoothingStyle::Linear(30.0))
+            .with_step_size(0.1)
+            .with_unit(" dB"),
+            body: percent(
+                FloatParam::new(
+                    "Body amount",
+                    dsp::engine::DEFAULT_BODY as f32,
+                    FloatRange::Linear { min: 0.0, max: 1.0 },
+                )
+                .with_smoother(SmoothingStyle::Linear(30.0)),
+            ),
+            decay: seconds("Decay", dsp::engine::DEFAULT_DECAY_S as f32, 0.3, 12.0),
+            brightness: seconds(
+                "Brightness (HF decay)",
+                dsp::engine::DEFAULT_BRIGHTNESS_S as f32,
+                0.03,
+                3.0,
+            ),
+            pluck_pos: percent(
+                FloatParam::new(
+                    "Pluck position",
+                    ip.pluck_pos,
+                    FloatRange::Linear {
+                        min: 0.05,
+                        max: 0.5,
+                    },
+                )
+                .with_smoother(SmoothingStyle::Linear(30.0)),
+            ),
+            legato_max: IntParam::new(
+                "Legato max interval",
+                ip.legato_max_semis as i32,
+                IntRange::Linear { min: 0, max: 12 },
+            )
+            .with_unit(" st"),
+            legato_margin: percent(FloatParam::new(
+                "Legato velocity margin",
+                ip.legato_vel_margin,
+                FloatRange::Linear { min: 0.0, max: 0.5 },
+            )),
+            hammer_vel: percent(FloatParam::new(
+                "Hammer-on velocity",
+                ip.hammer_vel,
+                FloatRange::Linear { min: 0.0, max: 1.0 },
+            )),
+            slide_max: millis("Slide time max", ip.slide_max_s * 1000.0, 30.0, 1000.0),
+            release_max: millis("Release time max", ip.lift_max_s * 1000.0, 15.0, 1000.0),
+            velocity_curve: FloatParam::new(
+                "Velocity curve",
+                ip.velocity_curve,
+                FloatRange::Skewed {
+                    min: 0.25,
+                    max: 4.0,
+                    factor: FloatRange::skew_factor(-1.5),
+                },
+            )
+            .with_value_to_string(formatters::v2s_f32_rounded(2)),
+            ghost_vel: percent(FloatParam::new(
+                "Ghost-note velocity",
+                ip.ghost_vel,
+                FloatRange::Linear { min: 0.0, max: 0.5 },
+            )),
+            cc11_depth: percent(FloatParam::new(
+                "CC11 depth",
+                ip.cc11_depth,
+                FloatRange::Linear { min: 0.0, max: 1.0 },
+            )),
+            pedal_mode: EnumParam::new("Pedal (CC64) mode", PedalModeParam::Off),
+            log_midi: BoolParam::new("Log MIDI", true),
+        }
+    }
+}
+
+pub struct WalkingBass {
+    params: Arc<WalkingBassParams>,
+    engine: Engine,
+    /// Last value sent to the engine per `Param::ALL` index (NaN = never sent).
+    sent: [f64; Param::ALL.len()],
+    logger: Option<MidiLogger>,
+    sample_time: u64,
+}
+
+impl Default for WalkingBass {
+    fn default() -> Self {
+        Self {
+            params: Arc::new(WalkingBassParams::default()),
+            engine: Engine::default(),
+            sent: [f64::NAN; Param::ALL.len()],
+            logger: None,
+            sample_time: 0,
+        }
+    }
+}
+
+fn param_index(p: Param) -> usize {
+    Param::ALL.iter().position(|&q| q == p).unwrap_or(0)
+}
+
+fn channel_number(c: Channel) -> u8 {
+    match c {
+        Channel::Number(n) => n,
+        Channel::Wildcard => 0,
+    }
+}
+
+impl WalkingBass {
+    /// Push changed parameter values to the engine, advancing smoothers by `steps` samples.
+    fn sync_params(&mut self, steps: u32) {
+        let p = &self.params;
+        let step = |f: &FloatParam| -> f64 {
+            if f.smoothed.is_smoothing() {
+                f.smoothed.next_step(steps) as f64
+            } else {
+                f.value() as f64
+            }
+        };
+        let values = [
+            (Param::GainDb, step(&p.gain)),
+            (Param::BodyAmount, step(&p.body)),
+            (Param::Decay, step(&p.decay)),
+            (Param::Brightness, step(&p.brightness)),
+            (Param::PluckPos, step(&p.pluck_pos)),
+            (Param::LegatoMaxSemis, p.legato_max.value() as f64),
+            (Param::LegatoVelMargin, p.legato_margin.value() as f64),
+            (Param::HammerVel, p.hammer_vel.value() as f64),
+            (Param::SlideTimeMax, p.slide_max.value() as f64 / 1000.0),
+            (Param::ReleaseTimeMax, p.release_max.value() as f64 / 1000.0),
+            (Param::VelocityCurve, p.velocity_curve.value() as f64),
+            (Param::GhostVel, p.ghost_vel.value() as f64),
+            (Param::Cc11Depth, p.cc11_depth.value() as f64),
+            (
+                Param::PedalMode,
+                match p.pedal_mode.value() {
+                    PedalModeParam::Off => 0.0,
+                    PedalModeParam::LetRing => 1.0,
+                    PedalModeParam::ForceLegato => 2.0,
+                },
+            ),
+        ];
+        for (param, v) in values {
+            let i = param_index(param);
+            if self.sent[i] != v {
+                self.sent[i] = v;
+                self.engine.set_param(param, v);
+            }
+        }
+    }
+
+    /// Engine event for a host event (and log it). `None` for events the engine ignores.
+    fn translate(
+        &mut self,
+        ev: &PluginNoteEvent<Self>,
+        block_start: u64,
+        mono_ns: u64,
+    ) -> Option<(u32, MidiEvent)> {
+        let (timing, me, kind, number, value, channel) = match *ev {
+            NoteEvent::NoteOn {
+                timing,
+                channel,
+                key: Key::Number(key),
+                velocity,
+                ..
+            } => {
+                let ch = channel_number(channel);
+                let me = MidiEvent::NoteOn {
+                    channel: ch,
+                    key,
+                    velocity,
+                };
+                (timing, me, Kind::NoteOn, key, velocity, ch)
+            }
+            NoteEvent::NoteOff {
+                timing,
+                channel,
+                key: Key::Number(key),
+                velocity,
+                ..
+            } => {
+                let ch = channel_number(channel);
+                let me = MidiEvent::NoteOff {
+                    channel: ch,
+                    key,
+                    velocity,
+                };
+                (timing, me, Kind::NoteOff, key, velocity, ch)
+            }
+            NoteEvent::Choke { timing, .. } => {
+                // A host choke: stop the string fast (as CC120, all sound off).
+                let me = MidiEvent::Cc {
+                    channel: 0,
+                    cc: 120,
+                    value: 1.0,
+                };
+                return Some((timing, me));
+            }
+            NoteEvent::MidiCC {
+                timing,
+                channel,
+                cc,
+                value,
+            } => (
+                timing,
+                MidiEvent::Cc { channel, cc, value },
+                Kind::Cc,
+                cc,
+                value,
+                channel,
+            ),
+            _ => return None,
+        };
+        if self.params.log_midi.value()
+            && let Some(l) = self.logger.as_mut()
+        {
+            l.push(Record {
+                kind,
+                channel,
+                number,
+                value,
+                sample: block_start + timing as u64,
+                mono_ns,
+            });
+        }
+        Some((timing, me))
+    }
+}
+
+impl Plugin for WalkingBass {
+    const NAME: &'static str = "Walking Bass";
+    const VENDOR: &'static str = "Hiina";
+    const URL: &'static str = "";
+    const EMAIL: &'static str = "hiina@hiina.space";
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[
+        AudioIOLayout {
+            main_input_channels: None,
+            main_output_channels: NonZeroU32::new(2),
+            ..AudioIOLayout::const_default()
+        },
+        AudioIOLayout {
+            main_input_channels: None,
+            main_output_channels: NonZeroU32::new(1),
+            ..AudioIOLayout::const_default()
+        },
+    ];
+
+    const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
+    const SAMPLE_ACCURATE_AUTOMATION: bool = false;
+
+    type Editor = ();
+    type SysExMessage = ();
+    type BackgroundTask = ();
+
+    fn params(&self) -> Arc<dyn Params> {
+        self.params.clone()
+    }
+
+    fn activate(
+        &mut self,
+        _audio_io_layout: &AudioIOLayout,
+        buffer_config: &BufferConfig,
+        _context: &mut impl ActivateContext<Self>,
+    ) -> bool {
+        self.engine.prepare(buffer_config.sample_rate as f64);
+        self.sent = [f64::NAN; Param::ALL.len()];
+        self.sample_time = 0;
+        if self.logger.is_none()
+            && let Some(dir) = logger::default_dir()
+        {
+            self.logger = MidiLogger::start(dir).ok();
+        }
+        if let Some(l) = &self.logger {
+            l.set_sample_rate(buffer_config.sample_rate);
+        }
+        true
+    }
+
+    fn reset(&mut self) {
+        self.engine.reset();
+    }
+
+    fn process(
+        &mut self,
+        buffer: &mut Buffer,
+        _aux: &mut AuxiliaryBuffers,
+        context: &mut impl ProcessContext<Self>,
+    ) -> ProcessStatus {
+        let n = buffer.samples();
+        let block_start = self.sample_time;
+        let mono_ns = self.logger.as_ref().map_or(0, |l| l.now_ns());
+        let channels = buffer.as_slice();
+        if channels.is_empty() {
+            return ProcessStatus::Normal;
+        }
+        let mut next = context.next_event();
+        let mut pos = 0;
+        while pos < n {
+            let len = SUB_BLOCK.min(n - pos);
+            while let Some(ev) = next {
+                if ev.timing() as usize >= pos + len {
+                    break;
+                }
+                if let Some((t, me)) = self.translate(&ev, block_start, mono_ns) {
+                    let off = (t as usize).saturating_sub(pos) as u32;
+                    self.engine.handle_event(off, me);
+                }
+                next = context.next_event();
+            }
+            self.sync_params(len as u32);
+            self.engine.process(&mut channels[0][pos..pos + len]);
+            pos += len;
+        }
+        // Events timed at or after the end of the block (should not happen): apply next block.
+        while let Some(ev) = next {
+            if let Some((_, me)) = self.translate(&ev, block_start, mono_ns) {
+                self.engine.handle_event(0, me);
+            }
+            next = context.next_event();
+        }
+        let (first, rest) = channels.split_at_mut(1);
+        for ch in rest.iter_mut() {
+            ch.copy_from_slice(first[0]);
+        }
+        self.sample_time += n as u64;
+        ProcessStatus::KeepAlive
+    }
+}
+
+impl ClapPlugin for WalkingBass {
+    const CLAP_ID: &'static str = "space.hiina.walking-bass";
+    const CLAP_DESCRIPTION: Option<&'static str> =
+        Some("Plucked double-bass physical model for walking bass lines");
+    const CLAP_MANUAL_URL: Option<&'static str> = None;
+    const CLAP_SUPPORT_URL: Option<&'static str> = None;
+    const CLAP_FEATURES: &'static [ClapFeature] = &[
+        ClapFeature::Instrument,
+        ClapFeature::Synthesizer,
+        ClapFeature::Mono,
+        ClapFeature::Stereo,
+    ];
+
+    fn remote_controls(&self, context: &mut impl RemoteControlsContext) {
+        let p = &self.params;
+        context.add_section("Walking Bass", |section| {
+            section.add_page("Sound", |page| {
+                page.add_param(&p.gain);
+                page.add_param(&p.body);
+                page.add_param(&p.decay);
+                page.add_param(&p.brightness);
+                page.add_param(&p.pluck_pos);
+                page.add_param(&p.velocity_curve);
+                page.add_param(&p.slide_max);
+                page.add_param(&p.release_max);
+            });
+            section.add_page("Playing", |page| {
+                page.add_param(&p.legato_max);
+                page.add_param(&p.legato_margin);
+                page.add_param(&p.hammer_vel);
+                page.add_param(&p.ghost_vel);
+                page.add_param(&p.cc11_depth);
+                page.add_param(&p.pedal_mode);
+                page.add_param(&p.log_midi);
+            });
+        });
+    }
+}
+
+nice_export_clap!(WalkingBass);

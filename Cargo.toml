@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["crates/dsp", "crates/render", "crates/plugin", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Hiina <hiina@hiina.space>"]
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+dsp = { package = "walking-bass-dsp", path = "crates/dsp" }
+
+# The DSP runs per sample in f64; keep it fast enough in debug/test builds that the
+# long-render tests finish quickly.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package.walking-bass-dsp]
+opt-level = 3
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = "symbols"

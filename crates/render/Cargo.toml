@@ -1,0 +1,17 @@
+[package]
+name = "walking-bass-render"
+description = "Render MIDI files through the Walking Bass engine to WAV"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "render"
+path = "src/main.rs"
+
+[dependencies]
+dsp.workspace = true
+midly = "=0.5.3"
+hound = "=3.5.1"
