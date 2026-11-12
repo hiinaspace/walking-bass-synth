@@ -91,14 +91,14 @@ impl Param {
 /// Defaults for the parameters that live in the engine itself.
 pub const DEFAULT_DECAY_S: f64 = 3.5;
 pub const DEFAULT_BRIGHTNESS_S: f64 = 0.35;
-pub const DEFAULT_BODY: f64 = 0.8;
+pub const DEFAULT_BODY: f64 = 1.0;
 
 const MAX_PENDING: usize = 1024;
 const SMOOTH_S: f64 = 0.02;
 const DC_HZ: f64 = 5.0;
 /// Fixed output level at 0 dB gain: puts a default-settings walking line near -17 LUFS
 /// integrated with its true peak under -1 dBFS (below the limiter knee).
-const OUTPUT_TRIM: f64 = 2.818_382_931_264_454; // +9.0 dB
+const OUTPUT_TRIM: f64 = 5.623_413_251_903_491; // +15.0 dB
 /// Soft limiter: linear below the knee, asymptotic to 1.0 above it.
 const KNEE: f64 = 0.8;
 

@@ -23,6 +23,12 @@ const DIRECT: f64 = 0.5;
 /// The direct path is gently low-passed: wood, not steel.
 const DIRECT_LP_HZ: f64 = 2500.0;
 
+/// Output tilt: two one-pole lowpasses on the body's output. A rough match to SWAM Double
+/// Bass, the owner's reference: on his own playing its long-term spectrum is level to about
+/// 130 Hz and then falls 6.5, 14, 23.5 and 36 dB in the octaves centred on 250 Hz, 500 Hz,
+/// 1 kHz and 2 kHz relative to this synth without the tilt. Round 5 replaces it with a fit.
+const TILT_HZ: [f64; 2] = [150.0, 300.0];
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Svf {
     a1: f64,
@@ -72,6 +78,9 @@ impl C {
     fn add(self, o: C) -> C {
         C(self.0 + o.0, self.1 + o.1)
     }
+    fn mul(self, o: C) -> C {
+        C(self.0 * o.0 - self.1 * o.1, self.0 * o.1 + self.1 * o.0)
+    }
     fn scale(self, s: f64) -> C {
         C(self.0 * s, self.1 * s)
     }
@@ -93,6 +102,8 @@ pub struct Body {
     modes: [Svf; MODES.len()],
     lp_a: f64,
     lp_z: f64,
+    tilt_a: [f64; 2],
+    tilt_z: [f64; 2],
     norm: f64,
     amount: f64,
 }
@@ -103,6 +114,8 @@ impl Default for Body {
             modes: [Svf::default(); MODES.len()],
             lp_a: 0.0,
             lp_z: 0.0,
+            tilt_a: [0.0; 2],
+            tilt_z: [0.0; 2],
             norm: 1.0,
             amount: 1.0,
         }
@@ -115,6 +128,7 @@ impl Body {
             m.set(fs, f, q);
         }
         self.lp_a = (-std::f64::consts::TAU * DIRECT_LP_HZ / fs).exp();
+        self.tilt_a = TILT_HZ.map(|f| (-std::f64::consts::TAU * f / fs).exp());
         self.norm = 1.0 / self.mean_power_gain(fs).sqrt();
         self.reset();
     }
@@ -122,6 +136,7 @@ impl Body {
     pub fn reset(&mut self) {
         self.modes.iter_mut().for_each(Svf::reset);
         self.lp_z = 0.0;
+        self.tilt_z = [0.0; 2];
     }
 
     /// Body amount, 0..1.
@@ -146,7 +161,12 @@ impl Body {
         // One-pole lowpass y = (1-a) x + a y z^-1.
         let w = std::f64::consts::TAU * f / fs;
         let den = C(1.0 - self.lp_a * w.cos(), self.lp_a * w.sin());
-        h.add(C(1.0 - self.lp_a, 0.0).div(den).scale(DIRECT))
+        let mut h = h.add(C(1.0 - self.lp_a, 0.0).div(den).scale(DIRECT));
+        for a in self.tilt_a {
+            let den = C(1.0 - a * w.cos(), a * w.sin());
+            h = h.mul(C(1.0 - a, 0.0).div(den));
+        }
+        h
     }
 
     /// Mean power gain over 40 Hz .. 2 kHz on a log grid (pink weighting).
@@ -169,6 +189,10 @@ impl Body {
         }
         self.lp_z = flush((1.0 - self.lp_a) * x + self.lp_a * self.lp_z);
         y += DIRECT * self.lp_z;
+        for (z, a) in self.tilt_z.iter_mut().zip(self.tilt_a) {
+            *z = flush((1.0 - a) * y + a * *z);
+            y = *z;
+        }
         let wet = y * self.norm;
         x + (wet - x) * self.amount
     }

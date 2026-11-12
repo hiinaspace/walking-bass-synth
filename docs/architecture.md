@@ -94,11 +94,11 @@ Any randomness must be seeded and deterministic so renders are reproducible.
 
 ## Body (`dsp::body`)
 
-Round 1: a handful of fixed resonators (air mode near 65 Hz, top mode near 115 Hz, a few broad ones above) so the bare string does not sound like a guitar. Round 5 replaces the coefficients with a fitted bank. Use a resonator form that stays accurate at 40–100 Hz in floating point (state-variable/TPT or coupled form in `f64`), not direct-form biquads in `f32`.
+Round 1: a handful of fixed resonators (air mode near 65 Hz, top mode near 115 Hz, a few broad ones above) so the bare string does not sound like a guitar, followed by an output tilt (two one-pole lowpasses, 150 and 300 Hz). The tilt is a rough match to SWAM's long-term spectrum on the owner's own playing (`corpus/takes/`): with it the octave bands from 45 Hz to 2 kHz are within about 3 dB of SWAM; without it the synth was 14, 23 and 36 dB brighter at 500 Hz, 1 kHz and 2 kHz. Known gaps: above 2.8 kHz the synth is now darker than SWAM, and below 45 Hz it has 13 to 22 dB more energy. The body amount defaults to 1 (the tilt only applies to the body path). Round 5 replaces the coefficients with a fitted bank. Use a resonator form that stays accurate at 40–100 Hz in floating point (state-variable/TPT or coupled form in `f64`), not direct-form biquads in `f32`.
 
 ## Output level
 
-At 0 dB output gain the engine applies a fixed trim (+9 dB) so that `corpus/midi/walk_blues_F_120.mid` at default settings peaks at -2.0 dBFS (true peak -2.0 dBTP), just under the soft limiter's knee (0.8, -1.9 dBFS), at -24.6 LUFS integrated. The placeholder pluck is very peaky (peak-to-loudness ratio about 22 dB), so -17 LUFS cannot be reached without the limiter or a change of tone. Velocity-127 notes (grids) reach the limiter's shoulder; that is its job.
+At 0 dB output gain the engine applies a fixed trim (+15 dB), set so that excerpts of the owner's playing come out within about 1 dB of SWAM's loudness at its default level (-18 to -24 LUFS integrated, depending on the excerpt), peaking between -2 and -5 dBFS. The soft limiter's knee is at 0.8 (-1.9 dBFS); the hardest notes reach its shoulder.
 
 ## Real-time rules for `dsp` and `plugin`
 
