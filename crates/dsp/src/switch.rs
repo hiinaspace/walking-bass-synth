@@ -284,6 +284,14 @@ impl Tunable for Switch {
             self.active = self.want();
         }
     }
+
+    fn burst_gain(&self, since_note_off_s: f64) -> f64 {
+        if self.active == FD as u32 {
+            self.fd.burst_gain(since_note_off_s)
+        } else {
+            self.wg.burst_gain(since_note_off_s)
+        }
+    }
 }
 
 impl StringCore for Switch {

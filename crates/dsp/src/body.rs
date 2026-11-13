@@ -272,10 +272,16 @@ impl Burst {
 
     /// A pluck with `force` 0..1 starts a new burst (it replaces one still running).
     pub fn start(&mut self, force: f64) {
-        if !force.is_finite() || force <= 0.0 || self.len == 0 {
+        self.start_with_gain(force, 1.0);
+    }
+
+    /// As [`Burst::start`], with the burst's level times `gain` (a gain of exactly 1 gives
+    /// the same samples as `start`).
+    pub fn start_with_gain(&mut self, force: f64, gain: f64) {
+        if !force.is_finite() || force <= 0.0 || self.len == 0 || gain.is_nan() || gain <= 0.0 {
             return;
         }
-        self.peak = BURST_PEAK * force.min(1.0).powf(BURST_FORCE_EXP);
+        self.peak = BURST_PEAK * force.min(1.0).powf(BURST_FORCE_EXP) * gain.min(1.0);
         self.t = 0;
     }
 

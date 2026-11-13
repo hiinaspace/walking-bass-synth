@@ -112,6 +112,12 @@ pub enum CoreParam {
     Decay,
     /// T60 at 2 kHz, seconds (clamped to at most `Decay`).
     Brightness,
+    /// Fingerboard contact amount 0..1 (0 = no contact). Cores without a board ignore it.
+    Interference,
+    /// Fraction 0..1 of the pluck's motion that is toward the fingerboard.
+    PluckDir,
+    /// Tension modulation (Kirchhoff-Carrier) amount 0..1 (0 = linear string).
+    TensionMod,
 }
 
 /// A string core with tunable knobs.
@@ -120,6 +126,12 @@ pub trait Tunable {
     /// Choose the string model, for a core that holds more than one (0 = waveguide,
     /// 1 = finite difference). Single-model cores ignore it.
     fn select_core(&mut self, _index: u32) {}
+    /// Gain on the engine's finger-noise burst for a pluck just given to this core, from the
+    /// time since the last note-off (seconds, infinite if none). Cores that keep the shared
+    /// burst level return exactly 1.
+    fn burst_gain(&self, _since_note_off_s: f64) -> f64 {
+        1.0
+    }
 }
 
 /// Largest `Damp` amount a core honours (larger values are clamped to it).

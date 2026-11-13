@@ -14,8 +14,9 @@
 //!   [`PEAK_ALLOW_DB`]: high FD notes decay faster and would otherwise be boosted into the
 //!   limiter. The table in `src/fd.rs` then sits 0.4 dB lower (the takes' loudness match),
 //!   so with it in place every residual reads about +0.4. Fit `decay` first:
-//!   the level depends on it. Run with the table set to zero for a fresh fit (the core is
-//!   linear, so one pass is exact); with it in place it prints the residual.
+//!   the level depends on it. Run with the table set to zero for a fresh fit (the sweep turns
+//!   the fingerboard contact and tension modulation off, so the core is linear and one pass
+//!   is exact); with it in place it prints the residual.
 //!
 //! ```text
 //! cargo run --release -p walking-bass-dsp --example fd_decay_sweep [decay|level] [sample_rate]
@@ -130,6 +131,9 @@ fn main() {
         .map_or(48_000.0, |s| s.parse().expect("sample rate"));
     let mut e = Engine::default();
     e.set_param(Param::Core, 1.0);
+    // Fitted on the linear core: no fingerboard contact, no tension modulation.
+    e.set_param(Param::Interference, 0.0);
+    e.set_param(Param::TensionMod, 0.0);
     e.prepare(fs);
     let top = MAX_SEMIS as u32;
     let vel = 80.0 / 127.0;

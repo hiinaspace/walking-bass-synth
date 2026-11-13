@@ -548,3 +548,424 @@ the three should sound the same (the change is 35 dB down), on key 40 at 120 the
 and by upper-partial level. On key 40 at 90 several partials move by 3-9 dB (a timbre change, no
 wobble). On key 49 at 120 listen for the slow swell and dip of the low notes (partial 2 at 138 Hz,
 about 2 dB) with the control up, and for the faster 6 Hz shimmer higher up that stays in all three.
+
+## Second probe: instrument bodies, timbral correction, fingering, panning
+
+This probe sweeps the controls the first probe left alone. SWAM is still a black box, in
+pizzicato mode, reverb and early reflections off, every other control at its factory value.
+Renders: `cache/swamprobe2/wav/` (git-ignored, about 40 renders of 9-17 notes). Tables:
+`cache/swamprobe2/tables/`. Plots: `cache/swamprobe2/plots/` (`body_ratio.png`,
+`body_filter_test.png`, `timbral_correction.png`, `fingering_pan.png`). Code:
+`tools/refgap/src/refgap/probe2.py`. Audition: `cache/listen/take1/bodies/index.html`.
+
+All controls in the manual list are automatable and listed by the plugin: Alternate Fingering
+(12), Instrument (24), Sordino (25), Pizz/C.Legno Poly (23), Timbral Correction (29), Harmonic A
+gain (30), Harm. A select (31), Harmonic B gain (32), Harm. B select (33), Strings Model (94),
+Random Finger (100), Panpot Type (102). Their raw values were read back from the plugin text:
+
+| control | raw value to text |
+|---|---|
+| Instrument (24) | 0 MILANO V3 (default), 0.09 MILANO, 0.25 TORINO V3, 0.42 TORINO, 0.59 NAPOLI V3, 0.75 NAPOLI, 0.92 ELECTRIC |
+| Alternate Fingering (12) | 0 Mid Position, 0.25 Near the Bridge, 0.75 Near the Nut + Open |
+| Strings Model (94) | 0 Real, 0.5 Virtual Adaptive Resizing |
+| Panpot Type (102) | 0 Dyn 1, 0.17 Dyn 2, 0.5 Acoust (default), 0.84 Balance |
+| Sordino (25), Timbral Correction (29) | 0 OFF, 0.5 ON |
+| Harmonic A / B gain (30, 32) | raw 0 to 1 is -8 to +8 dB (0.5 = 0.00 dB, the default); Harm. A/B select (31, 33) picks harmonic 1-6 |
+
+The first probe's "Instrument at 1" was the last body, ELECTRIC, not a generic "other model".
+The 0.17 / 0.33 / 0.5 / 0.67 / 0.83 / 1.0 values were used to pick the other six bodies. Not
+checked: Pizzicato Poly (it needs overlapping notes) and Random Finger beyond the default.
+
+### Summary
+
+- **Seven bodies exist.** In the first 30 ms the level ratio between two bodies is a smooth
+  function of frequency alone: the spread across 11 notes is 0.6-1.5 dB per third-octave band
+  (3 dB for ELECTRIC). MILANO is within 1-2 dB of MILANO V3 everywhere. The other five share one
+  shape against MILANO V3: +2 to +4 dB at 45-230 Hz, a peak of +6 to +9 dB at 285 Hz, +4 to +7 dB
+  at 360 Hz, a dip of -3 to -9 dB at 570-900 Hz, +3 to +6 dB at 1.8-2.9 kHz.
+- **After the first 30 ms it is not a pure post filter.** The ratio grows with time at 285 Hz
+  (+6 dB at onset, +12 to +18 dB at 0.3-0.8 s for TORINO, NAPOLI V3 and NAPOLI) and at 45-70 Hz
+  (+3 to +7 dB). Per-partial ratios at the same frequency move by 3-5 dB with velocity and note.
+  Body choice changes partial decay by about +1 to +7 dB/s (slower) in 300-1300 Hz. It does not
+  change the 3-10 kHz burst (same noise, same absolute level within 0.15 dB, except ELECTRIC at
+  -1.4 dB) and barely changes the bloom (ELECTRIC only, -2.1 dB).
+- **Timbral Correction adds nothing at its defaults.** On with both gains at 0 dB, the output
+  equals the off output to the last decimal in every partial. It is a two-band EQ of up to
+  +/-8 dB on any one chosen harmonic from 1 to 6, applied statically. None of SWAM's default
+  spectrum comes from it.
+- **Alternate Fingering changes the string.** On key 49 (two possible strings) Mid and Near the
+  Bridge give the same sound and Near the Nut differs. On keys 52-61 there are two or three
+  distinct renderings. Partials 2-3 move by 6-19 dB, partial 1 decay by 4-10 dB/s, the
+  interference ripple by 0.4-2.2 dB between positions at the same pitch.
+- **Panpot Type does nothing to the slow modulation, and almost nothing at all in pizzicato.**
+  Balance equals Acoustic to float rounding (-108 to -117 dB). Dyn 1 and Dyn 2 differ from
+  Acoustic by a time shift of up to 0.65 ms per note and 0.1-0.4 dB of level, and from each
+  other by -38 dB. The output is stereo with a note-dependent balance of -2.4 to +2.2 dB.
+- **The 6 Hz line on partials 6-8 is a Real string model property.** With String Model Virtual
+  it is 9-19 dB weaker on partial 6. It does not depend on channel or Panpot Type.
+- **Sordino is a gentle static low-pass**: -0.5 dB at 400-800 Hz, -1.1 dB at 0.8-1.3 kHz,
+  -2.0 dB at 1.3-2.6 kHz. Nothing under 400 Hz.
+
+### 1. Instrument bodies
+
+Method. 17 notes per body (written keys 40, 43, ..., 70 at velocity 75; 40, 52, 64 at 30 and 120),
+once at the default settings and once with Fingerboard Interference at 0 (a control, because the
+interference moves partial levels around by 10-30 dB and hides a body effect). Partial
+frequencies come from the MILANO V3 render of each note (tracked one partial after another, so
+inharmonicity is followed) and every body is read at the same frequencies: the spectrum peak
+within +/-0.15 f0, in three windows after the onset (A 0.05-0.25 s, B 0.25-0.75 s,
+C 0.75-1.4 s). Ratios are in dB, body minus MILANO V3. A second estimate uses 1/3-octave band
+energy of the whole signal (partials and noise) at velocity 75, in three windows (onset
+0-30 ms, body 30-300 ms, tail 0.3-0.8 s), median over 11 notes.
+
+Estimator limits. Tracked partials end near 1.8-2.2 kHz (above that the partials are under the
+noise floor), so the 2-5 kHz part of the response comes from the band-energy method only, in the
+onset window, where the attack noise carries it. The 56-80 Hz bin has no tracked partial (the
+first partial of the lowest notes does not pass the peak test), so 40-80 Hz rests on the band
+method and on 40-56 Hz partials. Resolution is a third of an octave; narrow modes are not
+resolved. Eleven notes only. The same-partial scatter of a pure filter is not zero: MILANO
+against MILANO V3 on key 40 at interference 0 gives 1.3 dB rms across velocities, which I take
+as the estimator floor.
+
+**Band ratio, dB re MILANO V3 (onset 0-30 ms / body 30-300 ms / tail 0.3-0.8 s), median of 11
+notes at velocity 75.** A dash means under 4 notes had that band within 80 dB of the note total.
+
+| band centre (Hz) | MILANO | TORINO_V3 | TORINO | NAPOLI_V3 | NAPOLI | ELECTRIC |
+|---|---|---|---|---|---|---|
+| 45 | -0/-1/+1 | +4/+7/+6 | +4/+5/+7 | +4/+5/+6 | +3/+6/+7 | +2/-2/+9 |
+| 57 | -1/+2/-0 | +4/+6/+6 | +3/+7/+6 | +3/+5/+7 | +3/+8/+7 | +0/-5/+4 |
+| 71 | -1/+2/-0 | +3/+5/+5 | +3/+7/+5 | +2/+5/+5 | +2/+7/+7 | +2/+0/+5 |
+| 90 | -1/-1/-0 | +2/+2/+3 | +1/+2/+3 | +1/+3/+3 | +1/+1/+2 | +2/-1/+0 |
+| 113 | -0/+0/-3 | +2/+1/+2 | +2/+1/-0 | +2/+1/-1 | +2/-0/-2 | +4/+0/+0 |
+| 143 | +0/+1/+1 | +3/+3/+4 | +3/+4/+4 | +3/+3/+4 | +4/+3/+2 | +3/+1/+4 |
+| 180 | -0/+1/+1 | +3/+3/+3 | +2/+3/+3 | +3/+3/+3 | +2/+3/+3 | +1/+1/+2 |
+| 226 | -1/-0/-0 | +2/+3/+3 | +1/+2/+2 | +2/+4/+3 | +1/+5/+5 | +2/+3/+3 |
+| 285 | -1/+5/+5 | +7/+8/+8 | +6/+12/+13 | +7/+13/+14 | +6/+14/+18 | +9/+4/+11 |
+| 359 | +1/-4/-2 | +5/+4/+7 | +4/-0/+5 | +4/+3/+5 | +4/+8/+5 | +7/+8/+7 |
+| 453 | -0/-1/+1 | +1/+1/+1 | +0/+1/+4 | -2/+0/+4 | -1/+0/+2 | +4/-1/+1 |
+| 570 | +0/-1/-3 | -3/-3/-3 | -3/-3/-4 | -7/-4/-3 | -6/-7/-3 | -4/-4/-4 |
+| 718 | +0/+3/+0 | -4/-4/-3 | -4/-0/+0 | -5/-1/+2 | -9/-7/-5 | -7/-3/-3 |
+| 905 | +0/+0/+1 | -2/-1/+2 | -2/+0/+3 | -3/-1/+0 | -4/+1/+2 | -3/-1/+1 |
+| 1140 | +1/+1/+1 | -2/-2/+3 | -1/-1/+2 | -0/-0/+2 | -1/-1/-1 | -1/-2/-1 |
+| 1437 | -2/+0/-1 | -2/-3/-1 | -4/-1/-1 | -4/-3/-3 | -4/-3/-7 | -4/-6/-4 |
+| 1810 | -2/-1/- | +1/+2/- | -2/+1/- | +3/+1/- | +6/+3/- | +3/+2/- |
+| 2874 | -0/-/- | +6/-/- | +6/-/- | +4/-/- | +6/-/- | +2/-/- |
+| 3620 | +0/-/- | +2/-/- | +2/-/- | +2/-/- | +2/-/- | -1/-/- |
+| 4561 | -0/-/- | -0/-/- | -1/-/- | -0/-/- | -3/-/- | -5/-/- |
+
+Plot: `body_ratio.png` (grey dots are partials at the default, cyan dots partials at
+interference 0, lines are the three windows).
+
+**Is it a smooth function of frequency alone? Yes in the first 30 ms, no later.**
+
+| body | onset window: half spread across notes (median over bands) | body window | tail window | partial ratio spread, all partials (default / interference 0), dB | same partial, velocity 30 vs 120, rms dB (default / interference 0) |
+|---|---|---|---|---|---|
+| MILANO | 0.7 | 3.0 | 3.1 | 5.7 / 6.2 | 5.2 / 1.3 |
+| TORINO V3 | 0.6 | 1.1 | 1.2 | 4.0 / 3.7 | 3.9 / 1.4 |
+| TORINO | 1.1 | 3.2 | 3.7 | 6.3 / 6.6 | 5.4 / 1.9 |
+| NAPOLI V3 | 1.5 | 3.0 | 4.2 | 6.9 / 7.2 | 3.8 / 2.4 |
+| NAPOLI | 1.4 | 4.3 | 5.0 | 8.1 / 8.3 | 4.4 / 2.7 |
+| ELECTRIC | 3.0 | 3.5 | 2.7 | 6.0 / 5.9 | 5.9 / 3.6 |
+
+(The last column is key 40, window A, the worst of keys 40/52/64 is 8 dB for NAPOLI. See
+`body_filter_test.png`, middle: points on the diagonal are filter-like.) Reading.
+
+- Onset window: the ratio does not depend on the note. A linear body filter after a common
+  excitation is consistent with the first 30 ms for all bodies except ELECTRIC.
+- TORINO V3 with interference at 0 is filter-like at every time and velocity (1.1-1.4 dB, near
+  the estimator floor). At the default its same-partial scatter is 3.9 dB, so the interference
+  contact model is not independent of the body: the ratio depends on how each body's partials
+  trade energy.
+- MILANO, TORINO, NAPOLI V3, NAPOLI and ELECTRIC are not filter-like later even with
+  interference at 0 (same-partial velocity scatter 1.9-3.6 dB at key 40, up to 6-8 dB on key 52
+  and 64; ratio grows with time by 3-12 dB at 45-70 Hz and 285 Hz). That fits a body that is
+  coupled to the string (it changes how the string loses energy), not a filter after it. A
+  black box cannot tell a coupled resonator from a per-body parameter set.
+
+**Decay.** Difference in partial decay rate re MILANO V3 between 0.15 s and 0.5 s (dB/s,
+positive = slower), median over partials, default settings (interference 0 agrees within 2 dB/s
+unless noted):
+
+| bin (Hz) | MILANO | TORINO V3 | TORINO | NAPOLI V3 | NAPOLI | ELECTRIC |
+|---|---|---|---|---|---|---|
+| 40-56 | +0.7 | +1.0 | +1.7 | -0.2 | +4.1 | +11.7 |
+| 80-225 | -0.2 to +0.5 | +0.8 to +1.0 | +0.8 to +1.4 | +0.6 to +1.2 | -0.3 to +1.7 | -0.1 to +0.7 |
+| 225-320 | +0.9 | +1.3 | +1.7 | +0.8 | +1.4 | +1.3 |
+| 320-450 | +2.3 | +3.4 | +6.6 | +5.8 | +3.4 | +1.7 |
+| 450-640 | +0.8 | +1.6 | +1.7 | +5.8 | +1.2 | -1.8 |
+| 640-900 | -1.1 | +1.3 | +6.9 | +6.1 | +2.3 | +2.6 |
+| 900-1280 | +1.2 | +3.0 | +6.4 | +5.8 | +7.8 | +0.9 |
+
+The scatter inside a bin is large (16th to 84th percentile spans 10-30 dB/s above 450 Hz). So
+the body choice changes decay by about 1 dB/s below 300 Hz and by 1-8 dB/s at 320-1300 Hz,
+body by body. The ELECTRIC bass rings 12 dB/s longer in 40-56 Hz (4 notes; 18 dB/s at the high
+end of the range).
+
+**Bloom, burst, thump (11 notes at velocity 75, difference to MILANO V3, median and range).**
+
+| body | bloom 30-50 ms re 4-12 ms (dB) | 3-10 kHz burst 0-5 ms, absolute (dB) | level 100-200 ms (dB) | burst waveform correlation (best lag within 2 ms) |
+|---|---|---|---|---|
+| MILANO | +0.1 (-0.6 to +0.9) | +0.1 | -0.6 | 0.95 |
+| TORINO V3 | -0.5 (-1.5 to +0.3) | +0.1 | +2.9 | 0.94 |
+| TORINO | -0.1 (-1.3 to +0.2) | +0.1 | +1.6 | 0.93 |
+| NAPOLI V3 | -0.3 (-1.3 to +0.2) | -0.1 | +2.9 | 0.95 |
+| NAPOLI | -0.2 (-1.3 to +2.2) | -0.1 | +1.6 | 0.95 |
+| ELECTRIC | -2.1 (-3.4 to +0.6) | -1.4 | +1.8 | 0.79 |
+
+- **Bloom** is unchanged (under 0.5 dB) except for ELECTRIC (-2.1 dB, and its broadband peak
+  comes about 21 ms earlier by the median; that peak-time estimate is noisy, the 10-90 % rise
+  time medians of -0.7 to -5.2 ms are as well, so only ELECTRIC's change is believed).
+- **The 3-10 kHz first-5-ms burst is body-independent.** It has the same absolute level
+  (within 0.15 dB; relative to the later level it looks 1.4-2.9 dB lower only because the body
+  makes the steady part louder by 1.6-2.9 dB) and the same waveform (0.93-0.95 correlation after
+  allowing 2 ms of shift; shifts come from the onset detector). ELECTRIC is 1.4 dB lower and
+  0.79 correlated. So the burst is generated before the body and not shaped by it.
+- **Fixed-frequency onset component.** In the 0-30 ms spectrum of the 11 notes the median
+  power peaks at 168 Hz in six bodies (182 Hz in ELECTRIC) at -7.6 to -8.6 dB re the onset total.
+  The spread across notes there is 2.8-3.3 dB (10 dB for ELECTRIC), so the component does not
+  move with the note. Its level changes by body only as the body gain at 170 Hz does (+3 dB).
+  Limits: a 30 ms window resolves about 50 Hz and keys 40-46 have f0 of 41-58 Hz, so this
+  cannot separate the thump from low partials of those notes. It is a bump at 170 Hz in common
+  to all notes, not a resolved resonance.
+
+**Body magnitude response, estimated.** Taken from the onset-window rows of the band table
+(the part that behaves as a filter), relative to MILANO V3 (0 dB). Only ratios are
+identifiable; the absolute response of any one body is not. Main features:
+
+| feature | frequency | size re MILANO V3 (MILANO is flat within 2 dB) |
+|---|---|---|
+| low lift | 45-230 Hz | +2 to +4 dB (ELECTRIC +0 to +2) |
+| main peak | 285 Hz, about a third of an octave wide (226 Hz +2, 359 Hz +4 to +7) | +6 to +9 dB |
+| dip | 570-720 Hz | -3 to -7 dB (NAPOLI -9 at 718 Hz, ELECTRIC -7) |
+| mild dip | 0.9-1.4 kHz | -1 to -4 dB |
+| upper bump | 1.8-2.9 kHz | +3 to +6 dB (NAPOLI +6 at 1.8 kHz, TORINO V3 and TORINO +6 at 2.9 kHz) |
+| above 3.6 kHz | | about 0 to +2 dB; ELECTRIC -1 to -5 dB |
+
+MILANO V3 (and MILANO) are the bodies with the flat 285 Hz band and no upper bump. The other
+five bodies differ from each other by 1-3 dB in the onset window except at 570-720 Hz (NAPOLI
+2-5 dB deeper) and for ELECTRIC at 45-60 Hz and above 3.6 kHz.
+
+### 2. Timbral correction
+
+Nine notes (keys 40, 46, 52, 58, 64, 70 at 75; 52 at 30 and 120; 64 at 120), partial level
+change re Timbral Correction off, median over notes, three windows. Plot:
+`timbral_correction.png`.
+
+| setting | partial 1 | partial 2 | partial 3 | partial 4 | partial 5 | partials 7+ |
+|---|---|---|---|---|---|---|
+| on, gains 0 dB | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 |
+| gain A +8 dB, off (control) | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 |
+| on, A = 2, gain +8 dB | +0.3 | +7.5 / +7.8 / +8.0 | +0.7 | +0.5 | +0.6 | median -0.7 |
+| on, A = 2, gain -8 dB | -0.3 | -7.9 / -8.0 / -8.0 | -1.2 | -0.5 | -0.4 | median 0.0 |
+| on, B = 3, gain +8 dB | 0.0 | +1.3 | +7.5 / +7.3 / +8.0 | +2.5 | +0.5 | median +0.8 |
+| on, A = 4, gain +8 dB | 0.0 | +0.5 | +2.1 | +8.0 | +4.2 | median +0.6 |
+
+(Three values are windows A / B / C.) What this shows.
+
+- With both gains at their default 0 dB the correction does nothing at all, switched on or off.
+  So no part of SWAM's pizzicato spectrum at its defaults comes from this block. The block
+  does nothing with its gain set while it is off.
+- The chosen harmonic moves by the full gain (+7.5 to +8.0, -7.9 to -8.0 dB). The change is
+  the same early and late (0.05-0.25, 0.25-0.75, 0.75-1.4 s): static, not time-varying.
+- It follows the harmonic number (2, 3, 4 give 2, 3, 4 times the note's f0), not a fixed
+  frequency.
+- The neighbouring harmonics get some of it, and more so for higher harmonics: +0.3 / +0.7 at
+  partials 1 and 3 for A = 2, +1.3 / +2.5 at 2 and 4 for B = 3, +2.1 / +4.2 at 3 and 5 for
+  A = 4. The upper neighbour gets more than the lower one. This is a peak filter of fixed
+  relative width that I cannot fully separate from the interference effect (the largest single
+  partial changes in partials 7+ are 5.8-12.4 dB, where partials trade energy).
+- Not checked: Harm. A or B above 4 and the range between 0 and +/-8 dB.
+
+### 3. Alternate Fingering
+
+Written keys 49, 52, 55, 58, 61 (sounding C#2 to C#3; the bass strings sound E1 A1 D2 G2) at
+velocities 75 and 120, in each position, and once more with String Model Virtual at the Near
+the Bridge position. Tables below are the mono mix at velocity 75. Level columns are the
+partial level at 100-200 ms in dBFS. "Tilt" is partials 5-12 against 1-4 in dB. B is the
+inharmonicity coefficient from partials 2-10 and is only reliable on key 49 (values under
+about 3e-5 on the other keys sit at the estimator floor). The slope of partials 5-12 over
+60-250 ms hits the noise floor (below -60 dB/s means gone within 50 ms).
+
+| key | position | B (1e-5) | partial 1 decay 0.3-0.8 s (dB/s) | p1 | p2 | p3 | p4 (dBFS, 100-200 ms) | tilt 5-12 vs 1-4 (dB) | partials 5-12 slope 60-250 ms (dB/s) | early pitch (cents) | ripple (dB rms) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 49 | Mid | 7.1 | -15.5 | -21.4 | -25.9 | -23.1 | -57.7 | -22.3 | -102 | 13.1 | 1.8 |
+| 49 | Bridge | 7.5 | -15.6 | -21.4 | -25.9 | -23.1 | -57.5 | -22.1 | -103 | 12.2 | 1.9 |
+| 49 | Nut+Open | 1.5 | -11.7 | -22.1 | -20.0 | -31.2 | -44.7 | -17.3 | -61 | 12.3 | 0.4 |
+| 49 | Virtual | 0.0 | -10.9 | -21.5 | -21.7 | -25.4 | -46.8 | -21.1 | -75 | 12.4 | 0.6 |
+| 52 | Mid | 0.4 | -15.9 | -23.8 | -17.2 | -34.6 | -38.7 | -24.5 | -69 | 9.9 | 0.8 |
+| 52 | Bridge | 0.9 | -20.6 | -23.6 | -24.0 | -31.6 | -54.2 | -20.8 | -83 | 8.3 | 1.9 |
+| 52 | Nut+Open | 0.0 | -11.1 | -25.3 | -14.3 | -50.8 | -35.8 | -25.6 | -36 | 11.9 | 0.4 |
+| 52 | Virtual | 1.9 | -16.0 | -22.6 | -19.7 | -31.3 | -44.3 | -22.8 | -63 | 11.4 | 0.4 |
+| 55 | Mid | 0.0 | -15.2 | -16.8 | -21.4 | -40.5 | -39.0 | -23.3 | -41 | 14.2 | 0.4 |
+| 55 | Bridge | 6.3 | -20.7 | -16.4 | -29.4 | -36.7 | -55.3 | -24.2 | -84 | 14.7 | 0.8 |
+| 55 | Nut+Open | 0.4 | -12.9 | -17.8 | -18.4 | -46.2 | -37.0 | -18.9 | -45 | 11.8 | 0.2 |
+| 55 | Virtual | 0.9 | -19.3 | -16.6 | -29.5 | -36.5 | -50.2 | -22.3 | -76 | 9.0 | 0.8 |
+| 58 | Mid | 2.7 | -20.3 | -14.3 | -32.9 | -36.5 | -49.6 | -28.1 | -62 | 11.5 | 0.7 |
+| 58 | Bridge | 1.4 | -20.2 | -14.3 | -35.0 | -36.3 | -46.4 | -30.0 | -49 | 16.7 | 0.5 |
+| 58 | Nut+Open | 0.5 | -15.2 | -14.5 | -28.2 | -41.7 | -40.3 | -24.9 | -31 | 3.7 | 0.3 |
+| 58 | Virtual | 12.7 | -23.0 | -15.1 | -35.3 | -38.8 | -45.0 | -29.3 | -53 | 2.3 | 0.8 |
+| 61 | Mid | 4.3 | -21.8 | -15.5 | -43.4 | -30.8 | -33.7 | -25.4 | -80 | 13.3 | 0.6 |
+| 61 | Bridge | 10.8 | -26.9 | -16.2 | -49.0 | -31.6 | -34.9 | -22.8 | -51 | 17.3 | 2.9 |
+| 61 | Nut+Open | 1.6 | -21.8 | -15.5 | -43.8 | -31.2 | -34.0 | -25.5 | -85 | 12.0 | 1.4 |
+| 61 | Virtual | 0.0 | -28.2 | -16.9 | -39.5 | -36.5 | -33.1 | -24.3 | -52 | 16.4 | 2.5 |
+
+Velocity 120 is in `cache/swamprobe2/tables/fing.md`; its ranges are smaller (partial 2 changes
+1.4-9.3 dB between positions).
+
+**Which string.** Only key 49 can be answered from the outside. Its pitch (sounding C#2) fits
+only the E string (ninth semitone) or the A string (fourth semitone). Mid and Near the Bridge
+are the same sound (waveforms 35 dB apart at velocity 75, partial levels within 0.2 dB,
+inharmonicity 7.1 and 7.5e-5, partial 1 decay -15.5 and -15.6 dB/s). Near the Nut + Open
+differs on every measure (inharmonicity 1.5e-5, decay -11.7 dB/s, partial 3 8 dB lower,
+partial 4 13 dB higher, tilt 5 dB brighter, ripple 0.4 against 1.8-1.9 dB). The thicker string
+at the same pitch has the larger inharmonicity, so Mid and Bridge are the E string (high
+fret) and Nut is the A string (low fret). That follows the manual's "near the nut = lowest
+fret numbers". It is an inference from one note.
+
+On keys 52 to 61 the pitch can be played on three or four strings. At velocity 75 key 52 gives three different
+sounds (waveform differences 3 dB, 3 dB and +3 dB re signal), key 55 gives three (mid and bridge
+are nearest, -8 dB), key 58 mid and nut are the nearest pair (-12 dB), key 61 mid and nut again
+(-10 dB). At velocity 120 key 58 mid and bridge are the nearest pair. So the grouping
+changes with velocity: it is not a fixed lookup, and which string the sound is on is not
+decided by pitch alone. I could not assign strings to these. Inharmonicity is under the
+estimator floor, and decay depends on pitch too.
+
+**What differs between strings at the same pitch** (range over the three positions, velocity 75;
+velocity 120 in brackets):
+
+| measure | key 49 | 52 | 55 | 58 | 61 |
+|---|---|---|---|---|---|
+| partial 2 level (dB) | 5.9 (6.5) | 9.7 (6.3) | 11.0 (9.3) | 6.8 (1.4) | 5.7 (2.5) |
+| partial 3 level (dB) | 8.1 (2.7) | 19.2 (12.7) | 9.4 (6.5) | 5.5 (1.0) | 0.7 (5.4) |
+| tilt 5-12 vs 1-4 (dB) | 5.0 (3.1) | 4.8 (5.7) | 5.4 (2.1) | 5.1 (1.5) | 2.7 (2.8) |
+| partial 1 decay (dB/s) | 3.9 (3.8) | 9.6 (1.3) | 7.8 (8.3) | 5.0 (3.2) | 5.1 (5.5) |
+| early pitch offset (cents) | 0.9 (8.8) | 3.6 (1.9) | 2.9 (14.3) | 13.1 (6.1) | 5.3 (9.0) |
+| ripple (dB rms) | 1.5 (0.6) | 1.6 (1.1) | 0.7 (1.3) | 0.4 (0.3) | 2.2 (0.5) |
+
+- Partial 1 level changes little (1-3 dB). The change is in partials 2-4: it is the pluck
+  position comb, which depends on the string, seen as 6-19 dB moves of single partials.
+- The partial 1 decay is the clearest string signature: the Nut position holds the fundamental
+  longer on keys 49 to 55 (-11 to -13 dB/s against -15 to -21), which fits a freer or open string.
+  The Bridge position decays fastest on keys 52, 55 and 61.
+- Early decay of partials 5-12 differs by 30-47 dB/s at velocity 75 (hard floor-limited, so
+  read as "different", not as a number), the Nut position is about 25-40 dB/s slower than Mid
+  on keys 49-58.
+- Early pitch offset differs by 1-13 cents without a pattern by position. Not a string
+  signature. The velocity-driven part (first probe) is much larger.
+- Interference ripple: key 49 Nut ripples 0.4 dB, Mid and Bridge 1.8-1.9 dB; key 52 Mid and
+  Nut 0.8 and 0.4, Bridge 1.9; key 61 Bridge 2.9. So the ripple is a string property (the
+  contact model sees the string), not a body property.
+- Against Strings Model Virtual (Near the Bridge): partial levels are a different spectrum
+  again, not one of the real ones; the fundamental decay is 3-10 dB/s slower than Real Bridge on key 49 and 55 and 1-4 dB/s faster on keys 58 and 61.
+
+So string effects at fixed pitch are large (up to 19 dB per partial) and are not the body
+effect: the body ratio was flat across notes in the first 30 ms, string choice alone gives
+6-19 dB partial changes at the same frequencies.
+
+### 4. Panpot Type and the slow modulation
+
+Eight notes (key 49 at 120, 75, 30, and 120 again; 52, 40, 64, 58 at 100), once per Panpot Type,
+once with String Model Virtual, once with Sordino on. Plot: `fingering_pan.png`, lower row.
+
+**Stereo.** The output is stereo and L and R are near copies. Per-note balance (mean
+L-R level over 0.05-1.45 s) is note dependent and the same for every Panpot Type:
+
+| key / velocity | 49/120 | 49/75 | 49/30 | 52/100 | 40/100 | 64/100 | 58/100 |
+|---|---|---|---|---|---|---|---|
+| L-R (dB), Acoust and Balance | +1.35 | +2.21 | +1.85 | -0.54 | -0.17 | +0.54 | -2.40 |
+| L-R (dB), Dyn 1 / Dyn 2 | +1.32 | +2.20 / +2.19 | +1.83 / +1.82 | -0.55 / -0.54 | -0.16 / -0.15 | +0.50 | -2.40 / -2.41 |
+
+L and R correlate 0.982-0.997 over 0.1-0.9 s; after the best gain the residual is -14 to -22 dB
+re L. There is also an inter-channel delay of 1 to 6 samples (0.02-0.13 ms) with the sign
+depending on the note. The balance moves by 0.2-1.3 dB inside one note. All of this is the same
+for all four Panpot Types. L-R balance does not change with velocity beyond 0.9 dB.
+
+**Panpot Type.** Acoust and Balance are identical to float rounding (-108 to -117 dB).
+Dyn 1 and Dyn 2 are 38 dB below the signal apart from each other, and 2.5-29 dB below the signal
+apart from Acoust on the waveform. In partial levels the Dyn types are +0.1 to +0.4 dB (median;
+rms 0.5-1.7 dB over partials) from Acoust. The waveform difference is a time shift: across the
+five notes tried the Dyn waveform leads or lags Acoust by -31 to +31 samples (up to 0.65 ms), the same
+in both channels. I did not separate a time offset from a pitch offset of under one cent. So the
+"small movements of the player" are a small per-note timing or phase change here, with no
+change to timbre, balance or ripple that these estimators see.
+
+**The slow modulation and the 6 Hz line (key 49).**
+
+| setting | partial 6: line level re partial 6 (dB) and offset (Hz) at v120 / v75 / v30 | partial 8: line level (dB) at v120 / v75 / v30 | partial 2 slow beat, rms dB (v120 / v75) | ripple, median partials 2-10 (dB; v120 / v75) |
+|---|---|---|---|---|
+| Acoust | -11.6 (+5.7) / -2.5 (+6.1) / -5.0 (+6.0) | -12.8 / -2.8 / -3.2 | 0.29 / 0.34 | 1.52 / 1.41 |
+| Balance | identical to Acoust | | | |
+| Dyn 1 | -11.9 (+6.2) / -3.2 (+6.0) / -5.2 (+6.0) | -12.1 / -2.9 / -3.4 | 0.30 / 0.35 | 1.68 / 1.26 |
+| Dyn 2 | -11.8 (+6.2) / -3.2 (+5.9) / -5.2 (+6.0) | -12.0 / -3.0 / -3.4 | 0.30 / 0.35 | 1.68 / 1.26 |
+| Virtual | -20.4 (edge) / -21.3 (+5.8) / -15.0 (edge) | -17.7 / -11.3 / -8.5 | 0.61 / 0.49 | 1.67 / 0.66 |
+| Sordino | -11.6 (+5.7) / -2.5 (+6.1) / -5.0 (+6.0) | -12.9 / -2.8 / -3.2 | 0.30 / 0.34 | 1.50 / 1.40 |
+
+("edge" means the strongest line is at the 3 Hz limit of the search, which is the foot of the
+main line, not a separate line.)
+
+- **Panpot Type.** The second line 5.7-6.2 Hz above partial 6 is there in all four types, at the
+  same level within 0.6 dB, at 3-12 dB below the main line. The slow ripple of the partials
+  moves by 0.1-0.2 dB between types at the same velocity (inside the estimator noise: the same
+  note repeated in one render varies by 0.14 dB). The two repeats of key 49 at 120 in one
+  render agree to 0.14 dB. Neither effect depends on Panpot Type.
+- **Mono against stereo.** The line is in L, R and the mono mix alike: partial 6, v120,
+  -11.6 / -11.7 / -11.6 dB (L / R / mono) at the default. The partial ripple of L, R and mono
+  agree to 0.0-0.3 dB (v120 default 1.30 / 1.44 / 1.52 dB). The modulation is in the string
+  signal before it is panned, not in a pan movement.
+- **String Model Virtual.** The 6 Hz line is weaker by 9 dB (v120, partial 6, 20.4 against
+  11.6), 19 dB (v75, 21.3 against 2.5) and 10 dB (v30, 15.0 against 5.0), and by 5-9 dB on
+  partial 8. So it is a property of the Real (four strings) model. The partial 2 slow beat is
+  about twice as big (0.61 against 0.30 dB at v120). The ripple at v75 halves (0.66 against 1.41), at v120 it is the same.
+- The interference-driven 0.5-4 Hz wobble of the first probe (partial 2 at 2.1 dB with a
+  0.1-1.6 s linear trend) is measured here with a different window (0.3-1.9 s, quadratic trend)
+  and reads 0.3 dB. The two numbers are not comparable; the comparison within this probe is
+  unchanged by Panpot Type, channel and Sordino.
+
+### 5. String Model and Sordino
+
+**Strings Model Real against Virtual.** In pizzicato Virtual (one ideal string) sounds like a
+different set of strings, not like a quieter one. The inharmonicity of key 49 goes from 7.1e-5 to
+under 2e-5 (an ideal string; its other positions are under the floor). Fundamental decay on
+key 49: -10.9 dB/s against -15.5 (Real Mid); partial 5 is 11 dB higher. Over the eight notes
+the partial levels differ from Real by 4.3 dB rms in the first 0.25 s, 7.5 dB at 0.25-0.75 s,
+9.4 dB at 0.75-1.4 s (median -0.4, +0.5, +3.2 dB): it is a re-arrangement of
+partials, with later partials holding up more on the low notes. The 6 Hz line weakens (above).
+The early pitch offset does not change (key 49: 12.4 against 10.4-13.1 cents). The mono level
+is +0.7 dB (key 49). The stereo balance stays within 0.4 dB. Compared with the three real
+Alternate Fingering positions, Virtual is not any of them; it is nearest to Near the Nut + Open
+on key 49 (fundamental decay -10.9 against -11.7 dB/s, ripple 0.6 against 0.4). The effect of
+Virtual with Alternate Fingering at Bridge is the last block of the fingering table.
+
+**Sordino.** On the 8 notes the output differs from Sordino off by -25 to -27 dB on the
+waveform, which is a low-pass. The partial levels change by -0.0 dB below 150 Hz, -0.1 dB at
+150-400 Hz, -0.5 dB at 400-800 Hz, -1.1 dB at 800-1300 Hz and -2.0 dB at 1.3-2.6 kHz in the
+first 0.25 s (-1.2 dB at 800-1300 Hz at 0.25-0.75 s: static, and decay is unchanged). The level at
+100-200 ms moves by under 0.1 dB, the ripple by 0.0-0.1 dB, the 6 Hz line by 0.0-0.1 dB, balance
+and bloom by under 0.05 dB and 0.0 dB. So in pizzicato it is a mute on the
+highest partials only, of about 1 dB at 1 kHz. Not checked: higher bands than 2.6 kHz (nothing
+above the noise floor in partials), the burst level, bowed modes.
+
+### What was not checked
+
+- Anything by ear. The audition holds six notes by seven bodies. Start with keys 40, 52 and 58
+  at velocity 75: compare MILANO V3 against NAPOLI and ELECTRIC for the 285 Hz weight and the
+  dip at 600-700 Hz.
+- Pizzicato Poly mode (needs overlapping notes), Random Finger beyond the default, legato.
+- Whether the body differences exist for velocities under 30 and over 120 on all notes (only
+  keys 40, 52, 64 had three velocities).
+- Strings for keys 52-61; the string identification above is from key 49 only.
+- The 56-80 Hz bin of partials (not sampled), content above 2 kHz in partials (below the floor).
+
+### Reproduce
+
+```sh
+# each under: systemd-run --user --scope -q -p MemoryMax=4G -p MemorySwapMax=512M --
+uv run --project tools/refgap python -m refgap.probe2 render      # 31 renders, under flock
+uv run --project tools/refgap python -m refgap.probe2 bodies      # also: bodies _i0, bands, bands _i0
+uv run --project tools/refgap python -m refgap.probe2 onset       # bloom, burst, onset spectrum
+uv run --project tools/refgap python -m refgap.probe2 tc
+uv run --project tools/refgap python -m refgap.probe2 feat 75,120 mono fing_mid fing_bridge fing_nut
+uv run --project tools/refgap python -m refgap.probe2 plots
+uv run --project tools/refgap python -m refgap.probe2 audition
+uv run --project tools/listen listen build cache/swamprobe2/audition --out cache/listen/take1/bodies
+```

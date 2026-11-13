@@ -40,10 +40,17 @@ pub enum Param {
     /// String model for all four strings: 0 = waveguide, 1 = finite difference. Safe to
     /// change while playing (the old model fades out).
     Core,
+    /// Fingerboard interference 0..1 (finite-difference core only; 0 = no board contact).
+    Interference,
+    /// Pluck direction 0..1: the fraction of the pluck's motion toward the fingerboard
+    /// (finite-difference core only).
+    PluckDir,
+    /// Tension modulation amount 0..1 (finite-difference core only; 0 = linear string).
+    TensionMod,
 }
 
 impl Param {
-    pub const ALL: [Param; 15] = [
+    pub const ALL: [Param; 18] = [
         Param::GainDb,
         Param::BodyAmount,
         Param::Decay,
@@ -59,6 +66,9 @@ impl Param {
         Param::PluckDelay,
         Param::Transpose,
         Param::Core,
+        Param::Interference,
+        Param::PluckDir,
+        Param::TensionMod,
     ];
 
     pub fn name(self) -> &'static str {
@@ -78,6 +88,9 @@ impl Param {
             Param::PluckDelay => "pluck_delay",
             Param::Transpose => "transpose",
             Param::Core => "core",
+            Param::Interference => "fbi",
+            Param::PluckDir => "pluckdir",
+            Param::TensionMod => "tmod",
         }
     }
 
@@ -92,6 +105,10 @@ pub const DEFAULT_BRIGHTNESS_S: f64 = 0.35;
 pub const DEFAULT_BODY: f64 = 1.0;
 /// Default string model (0 = waveguide, 1 = finite difference).
 pub const DEFAULT_CORE: u32 = 0;
+/// Defaults of the finite-difference core's nonlinear controls.
+pub const DEFAULT_FBI: f64 = crate::fd::FBI_DEFAULT;
+pub const DEFAULT_PLUCK_DIR: f64 = crate::fd::PLUCK_DIR_DEFAULT;
+pub const DEFAULT_TMOD: f64 = crate::fd::TMOD_DEFAULT;
 
 const MAX_PENDING: usize = 1024;
 const SMOOTH_S: f64 = 0.02;
@@ -139,6 +156,8 @@ pub struct Engine<C: StringCore + Tunable = Switch> {
     dc_x1: f64,
     dc_y1: f64,
     resets: u64,
+    /// Sample of the last note-off event (any key), for the burst gate.
+    last_off: Option<u64>,
 }
 
 impl Default for Engine<Switch> {
@@ -179,6 +198,7 @@ impl<C: StringCore + Tunable> Engine<C> {
             dc_x1: 0.0,
             dc_y1: 0.0,
             resets: 0,
+            last_off: None,
         }
     }
 
@@ -214,6 +234,7 @@ impl<C: StringCore + Tunable> Engine<C> {
         self.body.set_amount(self.body_amt);
         self.dc_x1 = 0.0;
         self.dc_y1 = 0.0;
+        self.last_off = None;
     }
 
     pub fn sample_rate(&self) -> f64 {
@@ -237,7 +258,10 @@ impl<C: StringCore + Tunable> Engine<C> {
         if let Some(c) = self.cores.get_mut(s) {
             c.gesture(g);
             if let Gesture::Pluck { force, .. } = *g {
-                self.bursts[s].start(force as f64);
+                let since = self.last_off.map_or(f64::INFINITY, |t| {
+                    self.now.saturating_sub(t) as f64 / self.sample_rate.max(1.0)
+                });
+                self.bursts[s].start_with_gain(force as f64, c.burst_gain(since));
             }
         }
     }
@@ -299,6 +323,15 @@ impl<C: StringCore + Tunable> Engine<C> {
                 self.cores.iter_mut().for_each(|c| c.select_core(i));
                 return;
             }
+            Param::Interference | Param::PluckDir | Param::TensionMod => {
+                let cp = match p {
+                    Param::Interference => CoreParam::Interference,
+                    Param::PluckDir => CoreParam::PluckDir,
+                    _ => CoreParam::TensionMod,
+                };
+                self.cores.iter_mut().for_each(|c| c.set_core_param(cp, v));
+                return;
+            }
             Param::PluckPos => ip.pluck_pos = v as f32,
             Param::LegatoVel => ip.legato_max_vel = v as f32,
             Param::SlideScale => ip.slide_scale = v as f32,
@@ -330,6 +363,9 @@ impl<C: StringCore + Tunable> Engine<C> {
     /// events never pile up in the interpreter's queue.
     #[inline]
     fn apply_event(&mut self, ev: MidiEvent) {
+        if let MidiEvent::NoteOff { .. } = ev {
+            self.last_off = Some(self.now);
+        }
         self.interp.handle(self.now, ev);
         self.next_due = self.interp.next_due();
         self.apply_due();

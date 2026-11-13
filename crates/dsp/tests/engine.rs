@@ -834,8 +834,10 @@ fn hard_notes_stay_under_the_limiter_knee_on_both_cores() {
     }
 }
 
-/// Both cores play a default-settings walking line at the same level (within 1 dB rms), at
-/// the level the takes were matched to SWAM at.
+/// Both cores play a default-settings walking line at the same level, at the level the takes
+/// were matched to SWAM at. Within 1 dB rms, except that the FD core may sit up to 2 dB under:
+/// since round 5 its fingerboard makes hard notes peakier, and its gain is set by the four
+/// takes' peaks staying under the limiter knee (it measured 1.3 dB under).
 #[test]
 fn cores_play_at_the_same_level() {
     let sr = 48_000.0;
@@ -860,7 +862,7 @@ fn cores_play_at_the_same_level() {
         "walking line rms: waveguide {:.2} dB, fd {:.2} dB",
         rms[0], rms[1]
     );
-    assert!((rms[0] - rms[1]).abs() < 1.0, "{rms:?}");
+    assert!((-1.0..2.0).contains(&(rms[0] - rms[1])), "{rms:?}");
     assert!((-26.0..-18.0).contains(&rms[0]), "{rms:?}");
 }
 

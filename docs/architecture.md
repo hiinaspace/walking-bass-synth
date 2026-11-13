@@ -147,7 +147,68 @@ The waveguide on the same run: 1.6 % and 3.1 % mean. The load average was about 
 - **Fast slides at 96 kHz are near the click limit.** The HF (above 6 kHz) 2 ms RMS of a 0.5 to 12 semitone slide in 0.15 s is −60.8 dB against the signal, as it was with constant finger R.
 - **The calibration and stop table assume the default `decay`/`brightness`.** Other settings scale the open-string losses, so their pitch and stopped-decay errors are unmeasured.
 - **A finger landing on a displaced string stores the bump's spring energy at once.** A real finger meets the string where it is. In the random-landing test, the fingers added about 0.3 × the energy the plucks put in. A landing whose spring rest position starts at the string's current displacement is deferred.
-- **Physics not modelled yet.** The pluck angle and the normal polarisation, the fingerboard barrier (no buzz or slap), any pluck-finger catch or release noise, and a lift thump.
+- **Physics not modelled yet.** The pluck angle and the normal polarisation, any pluck-finger catch or release noise, and a lift thump. (The fingerboard barrier came in round 5, below.)
+
+### Round 5: fingerboard, pluck direction, tension modulation (FD core only)
+
+The aim: core 1 should stop sounding like a smooth electric bass. The waveguide (core 0) renders bit-identical to round 4: takes a-d with `core=0`, compared with `cmp` against a build of 44ced7b.
+
+The first round-5 build failed its check. This section describes the second build. What changed between the two is under "Fixes after the check".
+
+**What was added.**
+- **Fingerboard.** A one-sided barrier from the stopping point (finger or nut) to the end of the board, 0.86 m. Force density is K [η]+^1.5, with K = 1e7 and Hunt-Crossley damping β = 1e-3 s/m. The gap follows the string over the board: nut clearance 0.5 mm, action 7 mm at the board end, 1.5 mm relief. A stopped string runs on a 1 cm finger pad with zero clearance, then straight to the bridge. Every gap is multiplied by a scale: 0.01 × 2^(4 (0.8 − fbi)) at the stopping point, fading to the real clearance over 1 m toward the bridge. On an open string the scale at the nut is 6 × larger, and it fades the same way. fbi 0 turns the board off.
+- **Pluck direction** (`pluckdir`, default 0.3). The fraction of the motion toward the board. Only the board sees it.
+- **Tension modulation** (`tmod`, default 0). Kirchhoff-Carrier, EA = 4e5 N × tmod, over the sounding length. It is off by default; see below.
+- **Scheme.** Both forces share one scalar auxiliary variable (SAV). The update stays explicit, with one rank-one correction per sample. The energy argument is in the doc comment on `Fd`. The stopped profile fades in over 20 ms once the finger has landed and is still, and out over 3 ms when it moves. Without that, a slide pumped energy into the string.
+- **Losses.** Stopped notes get 3 × the open string's sigma1, capped at 2e-3 (Mansour 2016; the cap binds on D and G). Open E's high-frequency T60 is 0.85 s (was 1.0).
+- **Burst.** On core 1 the burst is scaled by 0.15. After a note-off it is up to 20 dB lower, recovering linearly in dB over 150 ms.
+- **Pluck timing.** A pluck now starts at the next sample tick, after all of that sample's gestures. It then moves the nut-side damping strip to the new stopping finger at once, and makes any finger still leaving bridge-side of the new note finish leaving within the pluck release time.
+- **Level.** `CORE_MATCH_GAIN` is 0.3 dB lower than round 4. Takes a-d on core 1 peak at −2.7, −2.8, −7.1 and −4.3 dBFS (limiter knee −1.94). The engine test measures core 1 1.6 dB under core 0 on a walking line (allowed: 2 dB).
+- **Parameters.** `fbi`, `pluckdir` and `tmod` are in the engine, the plugin (a "String model" remote-controls page) and `render --list-params`. Old ids and presets are unchanged.
+
+**Fixes after the check.** The check found five failures. Numbers in brackets use the checker's estimators: partial ripple over partials 1-10 from 0.1 to 1.5 s, and the default render minus the fbi 0 render, re the signal, in four windows.
+
+1. **No partial ripple** (v120: 0.07, 0.03, 0.05 dB on keys 46, 52, 61; SWAM 2.24, 3.03, 2.61). Cause: the board was hard (K 1e10) and the pad had 0.2 mm clearance, so the string only touched at the very start of loud notes. A sweep showed two regimes. A hard board at near-zero gap acts like a sitar bridge: it throws energy into the upper partials, the finger and the stopped loss remove it, and the note loses 4-8 dB. A soft board at a tiny gap scale exchanges energy slowly between the low partials, with little loss. That is what SWAM's partials do. Change: K 1e7, pad clearance 0, gap scale 0.01 fading over 1 m. Now 0.59, 2.26, 2.61 dB. Raising β (to 30 ×) or adding constant contact damping only lowered the ripple.
+2. **Board effect only from v80, gone by 0.6 s at v75** (SWAM: −19 to −22 dB at v30, and it lasts). Same cause and change. Now at v30 the effect is −34 to −29 dB on key 46, −31 to −27 on 52 and −20 to −25 on 61, steady over all four windows. At v75 it is −5 to +3 dB, also steady.
+3. **Burst at v120 too low** (median 9.3 dB, SWAM +20 to +27). Cause: the hard board's buzz filled the 20-40 ms window the burst is measured against. The soft board does not buzz there. Now 40.0, 35.7 and 27.4 dB on keys 46, 52, 61 (SWAM 27.3, 28.0, 27.4), and 21.0 on open E (SWAM 25.7). Stopped notes are now above SWAM; see "Short of target".
+4. **First G-string note after a high G-string note came out as the linear core** (79 then 60: −30 dB). Two causes. The nut-side damping strip slid toward the new finger over its normal glide, so it still stopped the string near the old high note while the pluck loaded. And the finger of the old note was still leaving, bridge-side of the new one. Either way the pluck excited a short segment of string. Change: the pluck timing above. A new test plays 79 then 60 and compares 60 with 60 played alone: now −0.23 dB. With the change taken out, the same test reads −18.8 dB and fails.
+5. **Open E above the gate was a large departure** (no change up to v77, +9 dB at v125, centroid dark-then-bright up to 876 Hz, +61 cents at v120; SWAM gates at 67-68 with at most −3 dB). Cause: the open string used a uniform gap scale over the whole board with the hard board, so above the gate it slapped. Change: the soft board, and the open scale fades from the nut like the stopped one. Now the change is −112 dB at v62, −60 at v68, −44 at v74, −35 at v80 and −8 at v122 (SWAM −119 at v60, −43 at v70, −28 at v80, −3 at v127). At v120 the change is −5 to −1 dB re signal, the early pitch is +4.8 cents, and the centroid goes 133, 141, 150, 152 Hz at 10, 50, 200, 400 ms (SWAM 180, 163, 161, 155).
+
+**Why tension modulation is off.** Each 0.1 of `tmod` raised the early pitch by about 3 cents. The board contact alone already makes hard notes start sharper than SWAM's. It stays available as a parameter.
+
+**Measured** (tools/refgap `round5`: keys 40, 46, 49, 52, 61 at velocities 30, 75, 120, core 1, defaults). Medians over the twelve stopped notes unless marked. Rows marked "checker" use the checker's estimators.
+
+| | real range | SWAM | round 4 | round 5 |
+|---|---|---|---|---|
+| Partial ripple, dB (refgap) | — | 1.26 | 0.12 | 0.34 |
+| Partial ripple v120, keys 46/52/61, dB (checker) | — | 2.24 / 3.03 / 2.61 | 0.01 / 0.01 / 0.03 | 0.59 / 2.26 / 2.61 |
+| Board effect at v30, keys 46/52/61, dB re signal (checker) | — | −19..−11 / −22..−11 / −19..−11 | none | −34..−29 / −31..−27 / −25..−20 |
+| Partials 5-12, early slope, dB/s | −56 to −100 | −73 | −54 | −41 |
+| Open E, same slope, dB/s | several × longer | −15 | −13 | −13 |
+| Partials 5-12, late slope, dB/s | −5 to −21 | −43 | −47 | −45 |
+| Early pitch (20-100 ms) v120, keys 46/49/52/61, cents | about +6 | +15 / +12 / +21 / +36 | +1 / 0 / +1 / +1 | +23 / +23 / +30 / +53 |
+| Open E early pitch v120, cents | — | +1 | −1 | +5 |
+| Burst: 3-10 kHz, first 5 ms re 20-40 ms, dB (all notes) | +20 to +27 | 22 | 37 | 29.7 |
+| Spectral centroid peak (all notes) | — | 20 ms | 5 ms | 130 ms |
+| Open E board gating (change, 20-150 ms) | — | from v70 (−43 dB), v127 −3 | none | from v68 (−60 dB), v122 −8 |
+| Note after a high note on the same string, dB re alone | 0 | — | 0 | −0.2 |
+
+**Tests** (`tests/fd_nonlinear.rs`). 20 s of maximum plucks every 30 ms, on the lowest and highest notes, with fbi, pluckdir and tmod at 1, at 44.1, 48 and 96 kHz. In that run the energy books balance to under 3e-14 J per step, and the energy never exceeds the plucks' input. Silence after note-off reaches exact zero by about 7.3 s. Sustained pitch (0.5-1.5 s) has a worst error of 0.6 cents over keys 40-79 at velocities 30 and 120. Block sizes 1, 64 and 480 render identical samples, at the defaults and with tmod 0.5. fbi 0 / tmod 0 reproduces the round-4 core exactly on an open A pluck (fixture from the round-4 source). The SAV energy test covers slides, a release and an abrupt landing. A note after a high note on the same string keeps its level within 1.5 dB. The older `tests/fd.rs` tests run on the linear core (fbi 0, tmod 0).
+
+**Cost.** Mean share of a 64-sample block, 4 strings sliding, defaults: 15.6 % at 48 kHz and 41.7 % at 96 kHz (linear core 8 % and 20 %). Tension modulation is off by default; turning it on costs more, because it reaches every point.
+
+**Short of target.**
+- **The centroid peaks late** (130 ms, SWAM 20 ms). At v75 and v120 the board moves energy into the upper partials after the attack, so some notes go dark-then-bright instead of bright-then-dark. Key 61 at v75 goes 278, 456, 536, 442 Hz at 10, 50, 200, 400 ms (SWAM 278, 199, 151, 152). Key 52 at v75 has partials 5-12 rising at +11 dB/s early. This trades against the ripple. In a short sweep, K 3e6 gave a 25 ms peak but a ripple median of 0.17 dB, and K 5e6 or a 0.5 m span gave neither. The ripple was the failure asked for, so 1e7 stays. The choice is a listening call.
+- **Ripple is still short on soft notes and on key 46.** The refgap median is 0.34 dB against SWAM's 1.26. Key 46 at v120 is 0.59 against 2.24.
+- **The board effect at v30 is weaker than SWAM's on keys 46 and 52** in the later windows, by 10-15 dB.
+- **Hard stopped notes start sharper than SWAM** by 7-18 cents over 20-100 ms. Key 61 at v120 is +53 (SWAM +36). This is the board contact, not tension modulation, which is off.
+- **The burst on hard stopped notes is high** (36-40 dB on keys 46 and 52, SWAM 27-28). Scaling the burst cannot fix it. With no burst at all the refgap median is still 25.5 dB, because the string's own release transient is measured against a quiet 20-40 ms window. The burst gain of 0.15 was chosen from the sweep (0.1 gives 28.8 dB, 0.2 gives 30.7).
+- **Late decay of partials 5-12** is −45 dB/s against a real −5 to −21. The two-parameter loss cannot make a knee, and none was faked.
+- **Pluck levels were fitted on the linear core.** With the board on, stopped notes are 0.1-3 dB quieter at 100-300 ms than with fbi 0.
+
+**Not checked.** No listening by an owner; that is the judgement this round waits on. 44.1 and 96 kHz were not measured with refgap. Non-default `decay`/`brightness` with the board was not tried. A per-string board stiffness was tried only once (G at half K: key 61 v75 better, v120 worse) and not adopted. Aliasing was only scanned as the energy share above 16 kHz in the audition clips: −101 to −127 dB for round 5, against −102 to −115 for SWAM.
+
+**Audition.** `cache/round5/audition/{swam,r4,r5}/k<key>_v<vel>.wav` (2.5 s from 20 ms before the onset) and `phrase.wav` (take a, first 20 s). Each note's three clips are at −20 LUFS integrated. Page: `cache/listen/take1/round5/index.html`. The r4 clips come from round 4's sources (a `git archive` of 44ced7b built into a separate target directory). r4's `r5_notes` render and take a used that binary with `core=1`.
 
 ## Engine (`dsp::engine`)
 

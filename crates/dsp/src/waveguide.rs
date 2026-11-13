@@ -486,6 +486,8 @@ impl Tunable for Waveguide {
         match p {
             CoreParam::Decay => self.t60_f0 = value.clamp(0.05, 30.0),
             CoreParam::Brightness => self.t60_hf = value.clamp(0.01, 30.0),
+            // The waveguide has no fingerboard and no tension modulation.
+            CoreParam::Interference | CoreParam::PluckDir | CoreParam::TensionMod => return,
         }
         if self.fs > 0.0 {
             self.update_tuning();

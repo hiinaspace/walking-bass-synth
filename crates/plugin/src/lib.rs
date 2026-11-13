@@ -67,6 +67,15 @@ pub struct WalkingBassParams {
     /// String model for all four strings.
     #[id = "core"]
     pub core: EnumParam<CoreParam>,
+    /// Fingerboard interference (finite-difference model only).
+    #[id = "fbi"]
+    pub fbi: FloatParam,
+    /// Fraction of the pluck toward the fingerboard (finite-difference model only).
+    #[id = "pluckdir"]
+    pub pluck_dir: FloatParam,
+    /// Tension modulation amount (finite-difference model only).
+    #[id = "tmod"]
+    pub tmod: FloatParam,
 }
 
 fn pedal_param(m: dsp::PedalMode) -> PedalModeParam {
@@ -81,6 +90,18 @@ fn percent(p: FloatParam) -> FloatParam {
     p.with_unit(" %")
         .with_value_to_string(formatters::v2s_f32_percentage(0))
         .with_string_to_value(formatters::s2v_f32_percentage())
+}
+
+/// A 0..1 control shown as a percentage, smoothed.
+fn unit_percent(name: &str, default: f64) -> FloatParam {
+    percent(
+        FloatParam::new(
+            name,
+            default as f32,
+            FloatRange::Linear { min: 0.0, max: 1.0 },
+        )
+        .with_smoother(SmoothingStyle::Linear(30.0)),
+    )
 }
 
 fn seconds(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
@@ -195,6 +216,9 @@ impl Default for WalkingBassParams {
                     CoreParam::Waveguide
                 },
             ),
+            fbi: unit_percent("Fingerboard interference", dsp::engine::DEFAULT_FBI),
+            pluck_dir: unit_percent("Pluck direction (to board)", dsp::engine::DEFAULT_PLUCK_DIR),
+            tmod: unit_percent("Tension modulation", dsp::engine::DEFAULT_TMOD),
         }
     }
 }
@@ -270,6 +294,9 @@ impl WalkingBass {
                     CoreParam::FiniteDifference => 1.0,
                 },
             ),
+            (Param::Interference, step(&p.fbi)),
+            (Param::PluckDir, step(&p.pluck_dir)),
+            (Param::TensionMod, step(&p.tmod)),
         ];
         for (param, v) in values {
             let i = param_index(param);
@@ -493,6 +520,12 @@ impl ClapPlugin for WalkingBass {
                 page.add_param(&p.pedal_mode);
                 page.add_param(&p.transpose);
                 page.add_param(&p.log_midi);
+            });
+            section.add_page("String model", |page| {
+                page.add_param(&p.core);
+                page.add_param(&p.fbi);
+                page.add_param(&p.pluck_dir);
+                page.add_param(&p.tmod);
             });
         });
     }

@@ -1,12 +1,18 @@
 //! The finite-difference string core (`src/fd.rs`): tuning, decay, damping, the discrete
 //! energy balance with moving contacts, soak, slides, and switching cores while playing.
 //!
+//! These tests are on the linear core: fingerboard contact and tension modulation are off
+//! (`fbi` 0, `tmod` 0), so they check the same scheme, calibration and losses as before
+//! round 5. The nonlinear forces are tested in `tests/fd_nonlinear.rs`.
+//!
 //! Long sweeps are `#[ignore]`d: `cargo test --release -p walking-bass-dsp --test fd -- --ignored`.
 
 mod common;
 use common::*;
 use dsp::fd::{EnergyReport, Fd, MAX_FINGER_SPEED};
-use dsp::gesture::{FingerTarget, Gesture, OPEN_HZ, OPEN_NOTE, STRINGS, StringCore};
+use dsp::gesture::{
+    CoreParam, FingerTarget, Gesture, OPEN_HZ, OPEN_NOTE, STRINGS, StringCore, Tunable,
+};
 use dsp::{Engine, Param};
 
 const RATES: [f64; 3] = [44_100.0, 48_000.0, 96_000.0];
@@ -46,6 +52,8 @@ fn pluck(string: usize, force: f32) -> Gesture {
 fn fd(fs: f64, string: usize) -> Fd {
     let mut c = Fd::new();
     c.prepare(fs, OPEN_HZ[string]);
+    c.set_core_param(CoreParam::Interference, 0.0);
+    c.set_core_param(CoreParam::TensionMod, 0.0);
     c
 }
 
@@ -150,6 +158,8 @@ fn pitch_table_full_sweep() {
 fn fd_engine(fs: f64) -> Engine {
     let mut e = Engine::default();
     e.set_param(Param::Core, 1.0);
+    e.set_param(Param::Interference, 0.0);
+    e.set_param(Param::TensionMod, 0.0);
     e.prepare(fs);
     e
 }
@@ -313,6 +323,8 @@ const TABLE_OFFSET_DB: f64 = -0.4;
 /// Max distance from the level rule over `cases` at `fs`.
 fn level_gap(fs: f64, cases: &[(usize, f32)]) -> f64 {
     let mut e = Engine::default();
+    e.set_param(Param::Interference, 0.0);
+    e.set_param(Param::TensionMod, 0.0);
     e.prepare(fs);
     let mut worst = 0.0f64;
     for &(s, st) in cases {
@@ -1034,9 +1046,7 @@ fn notes_beyond_the_fd_range_hand_off_to_the_waveguide() {
         );
     }
     // Back in range: the next pluck plays on the FD string, in tune.
-    let mut e = Engine::default();
-    e.set_param(Param::Core, 1.0);
-    e.prepare(fs);
+    let mut e = fd_engine(fs);
     let x = render(
         &mut e,
         &[

@@ -266,7 +266,7 @@ unsafe fn exercise(entry: &clap_plugin_entry, path: &Path) {
         let params: *const clap_plugin_params = ext(plugin, CLAP_EXT_PARAMS);
         assert!(!params.is_null());
         let count = ((*params).count.unwrap())(plugin);
-        assert!((12..=17).contains(&count), "{count} params");
+        assert!((12..=20).contains(&count), "{count} params");
         let mut names = Vec::new();
         for i in 0..count {
             let mut info: clap_param_info = std::mem::zeroed();

@@ -94,14 +94,91 @@ pub const IMPULSE_S: f64 = 0.001;
 /// Bridge force (N) to engine units.
 pub const OUT_GAIN: f64 = 0.0102;
 
+// ---------------------------------------------------------------------------------------
+// Fingerboard contact and tension modulation (round 5). See [`Fd`] "Nonlinear forces".
+
+/// End of the fingerboard, metres from the nut (of the 1.06 m scale).
+pub const BOARD_END_M: f64 = 0.86;
+/// Open-string clearance over the board at the nut, metres.
+pub const BOARD_NUT_GAP_M: f64 = 0.0005;
+/// Open-string clearance at the end of the board (the action), metres.
+pub const BOARD_ACTION_M: f64 = 0.007;
+/// Relief: the board's scoop below a straight line, deepest at mid-board, metres.
+pub const BOARD_RELIEF_M: f64 = 0.0015;
+/// The simulated polarisation stands for the component of motion toward the board, so the
+/// millimetres above are not trusted as they are: near the stopping point every gap is
+/// multiplied by this. A small scale with a soft board ([`BOARD_K`]) gives SWAM's slow
+/// exchange between the low partials. A large scale with a stiff board gives a sitar-like
+/// buzz instead, which drains the note (round-5 check).
+pub const BOARD_GAP_SCALE: f64 = 0.01;
+/// Length of string bridge-side of a stopping finger's modelled width that still lies on
+/// the board, metres. Its clearance is [`FINGER_PAD_GAP_M`].
+pub const FINGER_PAD_M: f64 = 0.01;
+/// Clearance over the finger pad and added to the whole stopped profile, metres (before the
+/// gap scale). At zero the pad touches the string at any amplitude, so soft notes interact
+/// with the board too, as SWAM's do (round 4 used 0.2 mm, and only loud plucks touched).
+pub const FINGER_PAD_GAP_M: f64 = 0.0;
+/// An open string's scale at the nut is this times [`BOARD_GAP_SCALE`], so the open E starts
+/// to touch the board at about velocity 62-68, near SWAM's 67-68.
+pub const BOARD_OPEN_SCALE: f64 = 6.0;
+/// The gap scale applies at the stopping point (the finger, or the nut on an open string) and
+/// fades linearly to the real clearance over this distance toward the bridge, metres.
+pub const BOARD_SCALE_SPAN_M: f64 = 1.0;
+/// The stopped profile (and its pad) fades in over this once a finger has landed and stopped
+/// moving, and out over [`PAD_FALL_S`] when it starts to move or leave. A moving finger whose
+/// pad held the string on the board would pump energy into it: the finger's rising stiffness
+/// would land on string that the board had pushed off its rest line.
+pub const PAD_RISE_S: f64 = 0.02;
+pub const PAD_FALL_S: f64 = 0.003;
+/// Contact stiffness per unit length, N/m^2 per m^BOARD_ALPHA (force density `K [eta]+^alpha`).
+/// Soft (1e7) rather than the hard 1e10 of round 5's first build: with the near-zero gaps
+/// above, a hard board cascades energy into the upper partials, where the finger and the
+/// stopped loss remove it, and the note loses 4-8 dB.
+pub const BOARD_K: f64 = 1e7;
+/// Contact force exponent (Issanchou et al. 2018).
+pub const BOARD_ALPHA: f64 = 1.5;
+/// Contact damping (Hunt-Crossley): damping per unit length `BOARD_BETA K [eta]+^alpha`, s/m.
+/// Its loss is small at this K. More damping (to 30x, or a constant contact damping) only
+/// lowered the partial ripple.
+pub const BOARD_BETA: f64 = 1e-3;
+/// Fingerboard interference amount the defaults are fitted at (SWAM's normalised default).
+pub const FBI_DEFAULT: f64 = 0.8;
+/// Each step of 0.25 in the interference amount scales every gap by 2 (higher = closer).
+const FBI_OCTAVES: f64 = 4.0;
+/// Default fraction of the pluck's motion toward the board.
+pub const PLUCK_DIR_DEFAULT: f64 = 0.3;
+/// Axial stiffness EA at tension modulation amount 1, newtons (a steel-core bass string is
+/// about 1.6e5 to 2.3e5 N).
+pub const TM_EA_MAX_N: f64 = 4e5;
+/// Default tension modulation amount.
+/// Zero: tension modulation raises the early pitch by about 3 cents per 0.1, and the board
+/// contact already gives the hard notes their sharp start.
+pub const TMOD_DEFAULT: f64 = 0.0;
+/// Frequency-dependent loss while a finger stops the string, times the open string's
+/// (Mansour et al. 2016: the frequency-dependent loss factor about triples when stopped).
+pub const STOP_SIGMA1_FACTOR: f64 = 3.0;
+/// Finger-noise burst level on this core, times the shared level (`body::BURST_PEAK`).
+/// The burst metric on stopped notes stays at 26-31 dB whatever this is (the string's own
+/// release transient dominates), so it is set by the open strings and by ear.
+pub const BURST_GAIN: f64 = 0.15;
+/// A pluck right after a note-off has its burst this much lower (dB), rising linearly in dB
+/// to the full level [`BURST_OFF_S`] after the note-off (fast detached notes).
+pub const BURST_OFF_DB: f64 = -20.0;
+pub const BURST_OFF_S: f64 = 0.15;
+/// Floor of the scalar auxiliary variable, J (keeps the gradient finite at V = 0).
+const SAV_EPS: f64 = 1e-16;
+/// Time constant of the dissipative-only drift correction of the auxiliary variable.
+const SAV_PULL_S: f64 = 0.002;
+
 /// Output match: first-order shelves `(zero Hz, pole Hz)`, each `(s/wz + 1)/(s/wp + 1)`
 /// (unity at DC), fitted by least squares so the bare FD string's third-octave LTAS on the four
 /// takes matches the bare waveguide's within 1.9 dB rms (30 Hz-8.5 kHz, 48 kHz, release
 /// [`PLUCK_RELEASE_S`]). Net: +12 dB/octave from 194 Hz to 1.3 kHz, flattening above 4.9 kHz.
 pub const CORE_MATCH: [(f64, f64); 3] = [(194.2, 1298.7), (194.2, 1298.7), (4878.9, 1298.7)];
-/// Gain after [`CORE_MATCH`]: the fit's mean offset (-7.6 dB) plus +3.8 dB. With
-/// [`PLUCK_GAIN_DB`] it puts the FD core's four takes within 1 dB of SWAM's integrated loudness.
-pub const CORE_MATCH_GAIN: f64 = 0.6464;
+/// Gain after [`CORE_MATCH`]: the fit's mean offset (-7.6 dB) plus +3.8 dB, less 0.3 dB in
+/// round 5 so the four takes peak below the limiter knee with the board on (take a peaked at
+/// -1.96 dBFS, knee -1.94). The takes then play 1.0-1.6 dB under SWAM's rms.
+pub const CORE_MATCH_GAIN: f64 = 0.6245;
 
 /// [`CORE_MATCH`] at one sample rate: bilinear transform, prewarped at each corner.
 #[derive(Clone, Copy, Debug, Default)]
@@ -156,7 +233,7 @@ const REF_BRIGHT_S: f64 = 0.35;
 /// Per string (E, A, D, G): open-string T60 at the fundamental and at [`HF_HZ`], seconds,
 /// at the default `Decay`/`Brightness`. Tuned so the held-note level drop from 0.1 s to 0.9 s
 /// matches SWAM (`docs/swam-measurements.md`).
-const OPEN_T60: [[f64; 2]; 4] = [[5.3, 1.0], [4.0, 1.0], [4.55, 1.0], [3.9, 1.0]];
+const OPEN_T60: [[f64; 2]; 4] = [[5.3, 0.85], [4.0, 1.0], [4.55, 1.0], [3.9, 1.0]];
 
 /// Extra level drop of a stopped note, dB/s, per string and whole semitone 0..=25 (linear in
 /// between). Uniform passive damping while a finger stops the string. Fitted at 48 kHz by
@@ -291,6 +368,11 @@ impl Grid {
             (lo as usize, hi as usize)
         }
     }
+}
+
+/// Frequency-dependent loss coefficient of a stopped string with open-string loss `s1`.
+pub fn stopped_sigma1(s1: f64) -> f64 {
+    (s1 * STOP_SIGMA1_FACTOR).min(SIGMA1_CAP)
 }
 
 /// Finger damping (N s/m^2) of a finger centred at `x`: [`FINGER_R`] scaled by the sounding
@@ -755,14 +837,15 @@ fn build_calib(fs: f64, open_hz: f64) -> Calib {
     let grid = Grid::new(fs, c, n);
     let sig = grid.sigmas(open_hz, t1, t2);
 
-    // Pitch vs finger position, from the bump fully off the nut end to past MAX_SEMIS.
+    // Pitch vs finger position, from the bump fully off the nut end to past MAX_SEMIS, with
+    // the stopped string's frequency-dependent loss (it shifts the pitch slightly).
     let x_end = LENGTH_M * (1.0 - (-(MAX_SEMIS + 0.5) / 12.0f64).exp2());
     let dx = 0.25 * grid.h;
     let x0 = -0.5 * grid.width;
     let count = ((x_end - x0) / dx).ceil() as usize + 1;
     let mut xs = Vec::with_capacity(count);
     let mut lfs = Vec::with_capacity(count);
-    let mut e = Eig::new(grid, sig.0, sig.1);
+    let mut e = Eig::new(grid, sig.0, stopped_sigma1(sig.1));
     let mut z: Option<C64> = None;
     for j in 0..count {
         let xf = x0 + j as f64 * dx;
@@ -1079,6 +1162,40 @@ struct EnergyTrack {
 }
 
 /// The finite-difference string.
+///
+/// # Nonlinear forces
+///
+/// Two conservative nonlinear forces act on the linear update: the fingerboard (a one-sided
+/// distributed barrier from the stopping point to [`BOARD_END_M`], force density
+/// `K [eta]+^1.5`, `eta = -p u - gap(x)`, `p` = [`CoreParam::PluckDir`]) and Kirchhoff-Carrier
+/// tension modulation (`V = EA / (8 L) (int u_x^2)^2`). Both enter through one potential
+/// `V(u) = V_board + V_tm >= 0` and are solved with a scalar auxiliary variable (SAV), so the
+/// update stays explicit (one rank-one correction per sample, no iteration).
+///
+/// Why it is bounded. Let `psi` stand for `sqrt(2V)` and `g = grad V / sqrt(2V + eps)`. The
+/// step is `u^{n+1} = u* - c g lambda` with `lambda = mu_t+ psi = psi + <g, u^{n+1} - u^{n-1}>
+/// / 4` and `psi^{n+1/2} = psi^{n-1/2} + <g, u^{n+1} - u^{n-1}> / 2`, where `u*` is the linear
+/// update and `c` its per-point implicit coefficient. Taking the inner product of the force
+/// term with the centred velocity gives exactly the change of `psi^2 / 2`, so
+/// `H = H_linear + psi^2 / 2` obeys the linear scheme's balance
+/// `H^{n+1/2} - H^{n-1/2} = W_finger - k Q + k P`: losses `Q >= 0`, pluck work `P`, and the
+/// work of the finger's own changing stiffness `W_finger`. Whatever `V` and `g` are (any gap,
+/// any `K`, any geometry change between steps), the nonlinear part adds no energy. Three
+/// corrections keep `psi` honest, and none adds energy:
+/// - drift: when `|psi| > sqrt(2V)`, `psi` is pulled toward it over `SAV_PULL_S` (only ever
+///   down, so `psi^2` falls; the loss is booked in `Q`);
+/// - sign: `psi` is kept non-negative. A negative `psi` (a hard release can overshoot) turns
+///   every force around, and the board then holds the string in it (round-5 bug: up to 120
+///   cents sharp). Flipping the sign leaves `psi^2`, so `H`, unchanged;
+/// - contact damping (Hunt-Crossley, [`BOARD_BETA`]) is implicit per point, a loss in `Q`.
+///
+/// What the argument does not cover is the finger. Its stiffness grows as it lands, and that
+/// work `W_finger` can be positive. A pad that held the string on the board while the
+/// finger slid would feed it (energy rose to 9x the plucks' input in a slide test), so the
+/// stopped board profile fades in over [`PAD_RISE_S`] only once the finger has landed and
+/// stopped, and out over [`PAD_FALL_S`] when it moves. Tests: `tests/fd_nonlinear.rs`
+/// (balance residual under 1e-9 of the energy; energy never above input plus finger work,
+/// including 20 s of maximum plucks every 30 ms at three rates).
 #[derive(Debug, Default)]
 pub struct Fd {
     fs: f64,
@@ -1106,7 +1223,11 @@ pub struct Fd {
     decay_scale: f64,
     bright_scale: f64,
     s0_base: f64,
+    /// Frequency-dependent loss of the open string, and the one applied this step (it rises
+    /// to [`stopped_sigma1`] while a finger stops the string) and the previous step's.
+    s1_open: f64,
     s1: f64,
+    s1_prev: f64,
     s0: f64,
     s0_used: f64,
     s0_count: u32,
@@ -1127,6 +1248,49 @@ pub struct Fd {
     tick_count: u32,
     full_rebuild: bool,
     energy: EnergyTrack,
+
+    // Fingerboard contact and tension modulation.
+    fbi: f64,
+    pluck_dir: f64,
+    tmod: f64,
+    /// Board relief below the straight line per point (unscaled), metres.
+    rel: Vec<f64>,
+    /// Gap (m) at point l, on points `c_lo..=c_hi`, is `gap_m` times the blend by `gap_e`
+    /// of the open profile `gap_a + gap_b x + rel[l]` and the stopped profile
+    /// `max(0, gap_sb (x - gap_xp)) + rel[l] - gap_rf` (floored at 0; `gap_rf` is the relief at
+    /// the finger less [`FINGER_PAD_GAP_M`]). `gap_m` is infinite
+    /// when the contact is off.
+    gap_a: f64,
+    gap_b: f64,
+    gap_sb: f64,
+    gap_xp: f64,
+    gap_rf: f64,
+    gap_e: f64,
+    gap_m: f64,
+    c_lo: usize,
+    c_hi: usize,
+    /// Length that stretches under tension modulation (the sounding length), metres.
+    tm_len: f64,
+    /// Per point: gradient of the auxiliary variable, update gain, contact damping.
+    gv: Vec<f64>,
+    cv: Vec<f64>,
+    rc: Vec<f64>,
+    /// Points the nonlinear pass wrote last step (cleared at the next).
+    nl_lo: usize,
+    nl_hi: usize,
+    /// The scalar auxiliary variable psi^{n-1/2} (psi^2 / 2 is the nonlinear energy).
+    psi: f64,
+    psi_pull: f64,
+    /// Energy the drift correction removed this step (bookkeeping).
+    psi_loss: f64,
+    /// Finger-pad envelope 0..1 (the stopped board profile's weight) and its slews.
+    pad: f64,
+    pad_up: f64,
+    pad_down: f64,
+    /// A pluck given since the last tick: (force, position, load time).
+    pending_pluck: Option<(f64, f64, f64)>,
+    /// Move the nut-side strip's edge to the stopping finger at once (set by a pluck).
+    strip_snap: bool,
 }
 
 impl Fd {
@@ -1136,6 +1300,10 @@ impl Fd {
             bright_scale: 1.0,
             silent: true,
             slot: std::array::from_fn(|i| i),
+            fbi: FBI_DEFAULT,
+            pluck_dir: PLUCK_DIR_DEFAULT,
+            tmod: TMOD_DEFAULT,
+            gap_m: f64::INFINITY,
             ..Default::default()
         }
     }
@@ -1157,12 +1325,21 @@ impl Fd {
 
     /// Whether the string is at rest and being skipped.
     pub fn is_silent(&self) -> bool {
-        self.silent && !self.pluck.active && !self.tap.active && !self.pull.active
+        self.silent
+            && !self.pluck.active
+            && !self.tap.active
+            && !self.pull.active
+            && self.pending_pluck.is_none()
     }
 
     /// Current total uniform loss coefficient s0, 1/s.
     pub fn sigma0(&self) -> f64 {
         self.s0
+    }
+
+    /// Frequency-dependent loss coefficient in use now (open: fitted; stopped: raised).
+    pub fn sigma1(&self) -> f64 {
+        self.s1
     }
 
     /// Largest |u| on the string now, metres.
@@ -1229,7 +1406,7 @@ impl Fd {
             t2 * self.decay_scale.min(1.0) * self.bright_scale,
         );
         self.s0_base = s0;
-        self.s1 = s1;
+        self.s1_open = s1;
     }
 
     fn stop_extra_db_s(&self, semis: f64) -> f64 {
@@ -1451,7 +1628,8 @@ impl Fd {
         }
         let mut st = self.strip_s;
         st.weight = w_to;
-        if st.weight <= 1e-9 || self.strip_s.weight <= 1e-9 {
+        if st.weight <= 1e-9 || self.strip_s.weight <= 1e-9 || self.strip_snap {
+            self.strip_snap = false;
             st.edge = self.strip_edge_to;
         } else {
             let step = MUTE_EDGE_SPEED / self.fs;
@@ -1519,11 +1697,109 @@ impl Fd {
                 self.idn[l] = 1.0 / (1.0 + sk + a + b);
             }
         }
+
+        // Stopped: the frequency-dependent loss rises with the stopping finger's contact.
+        let e_stop = stop
+            .filter(|&i| self.contacts[i].on || self.contacts[i].env > 0.0)
+            .map_or(0.0, |i| self.contacts[i].env);
+        self.s1_prev = self.s1;
+        self.s1 = self.s1_open + (stopped_sigma1(self.s1_open) - self.s1_open) * e_stop;
+        // The finger pad holds the string on the board only once the finger has landed and
+        // while it does not move (see FINGER_PAD_M).
+        let settled = stop.is_some_and(|i| {
+            let c = &self.contacts[i];
+            c.on && c.env >= 1.0 && c.glide_i >= c.glide_n
+        });
+        if settled {
+            self.pad = (self.pad + self.pad_up).min(1.0);
+        } else {
+            self.pad = (self.pad - self.pad_down).max(0.0);
+        }
+        let e_board = e_stop * self.pad;
+        self.board_geometry(&g, stop.map(|i| (self.contacts[i].x, e_board)));
+    }
+
+    /// The board under the sounding string: a straight string from the stopping finger
+    /// (pressed onto the board) or the nut to the bridge, over a board with relief that ends at
+    /// [`BOARD_END_M`]. `stop` = (finger centre, its contact envelope); while the envelope
+    /// ramps the profile blends with the open string's.
+    fn board_geometry(&mut self, g: &Grid, stop: Option<(f64, f64)>) {
+        // Bridge height over the board's plane, from the open string's clearances.
+        let hb = BOARD_NUT_GAP_M + (BOARD_ACTION_M - BOARD_NUT_GAP_M) * LENGTH_M / BOARD_END_M;
+        // Open string: z = n0 + (hb - n0) x / L.
+        self.gap_a = BOARD_NUT_GAP_M;
+        self.gap_b = (hb - BOARD_NUT_GAP_M) / LENGTH_M;
+        let (mut x_lo, mut ls) = (0.0, LENGTH_M);
+        self.gap_e = 0.0;
+        if let Some((xf, e)) = stop
+            && e > 0.0
+        {
+            let xf = xf.clamp(0.0, BOARD_END_M);
+            let rf = BOARD_RELIEF_M * 4.0 * (xf / BOARD_END_M) * (1.0 - xf / BOARD_END_M);
+            // Stopped string: pressed onto the board under the finger pad, then straight to
+            // the bridge: z = max(0, (hb + r(xf)) (x - xp) / (L - xp)) + r(x) - r(xf).
+            let xp = xf + 0.5 * FINGER_WIDTH_CELLS * g.h + FINGER_PAD_M;
+            self.gap_sb = (hb + rf) / (LENGTH_M - xp);
+            self.gap_xp = xp;
+            self.gap_rf = rf - FINGER_PAD_GAP_M;
+            self.gap_e = e;
+            x_lo = xf;
+            ls = LENGTH_M - xf * e;
+        }
+        self.tm_len = ls.max(0.05);
+        let lo = ((x_lo / g.h).floor() as usize + 1).max(1);
+        let hi = ((BOARD_END_M / g.h).floor() as usize).min(g.n - 1);
+        (self.c_lo, self.c_hi) = (lo, hi);
+        self.gap_m = if self.fbi > 0.0 && self.pluck_dir > 0.0 {
+            BOARD_GAP_SCALE * (FBI_OCTAVES * (FBI_DEFAULT - self.fbi)).exp2()
+        } else {
+            f64::INFINITY
+        };
+    }
+
+    /// Start the pluck given at this sample: centre, width and level follow the stopping
+    /// finger as it is after all of this sample's gestures.
+    fn place_pluck(&mut self, grid: &Grid, force: f64, pos: f64, load: f64) {
+        // A finger still leaving bridge-side of the new stopping point would stop the string
+        // between the plucking finger and the new note while the pluck loads, so the pluck
+        // would excite the short segment (round-5 bug: a note after a high note on the same
+        // string came out up to 17 dB quiet and nearly linear). The player has lifted it before
+        // plucking: it finishes leaving within PLUCK_RELEASE_S.
+        let stop = self.stop_semis();
+        let fast = 1.0 / (PLUCK_RELEASE_S * self.fs);
+        for c in self.contacts.iter_mut() {
+            if !c.on && c.env > 0.0 && c.semis > stop {
+                c.env_step = c.env_step.max(fast);
+            }
+        }
+        // The nut-side damping strip (the other fingers) is placed with the new note, not slid
+        // there: sliding at MUTE_EDGE_SPEED it damped the new note's sounding length for up to
+        // 27 ms after a high note on the same string.
+        self.strip_snap = true;
+        let ls = self.sounding_length();
+        let centre = LENGTH_M - pos * ls;
+        // Keep the finger on the sounding segment: off the bridge and clear of the
+        // stopping finger's bump.
+        let room = (pos * ls).min((1.0 - pos) * ls - grid.width).max(0.0);
+        let width = PLUCK_WIDTH_M.min(2.0 * room);
+        let gain_db = table_at(&PLUCK_GAIN_DB[self.string], self.stop_semis());
+        let gain = 10f64.powf(gain_db / 20.0);
+        let f = &mut self.pluck;
+        f.place(grid, centre, width);
+        f.kind = ForceKind::Pluck;
+        f.amp = PLUCK_MAX_N * force * gain;
+        f.n_up = ((load * self.fs).round() as u32).max(1);
+        f.n_down = ((PLUCK_RELEASE_S * self.fs).round() as u32).max(1);
+        f.t = 0;
+        f.active = force > 0.0;
     }
 
     /// One sample of the string. Returns the bridge force, newtons.
     fn step(&mut self) -> f64 {
         let Some(g) = self.g else { return 0.0 };
+        if let Some((force, pos, load)) = self.pending_pluck.take() {
+            self.place_pluck(&g, force, pos, load);
+        }
         self.control();
         let forcing = self.pluck.active || self.tap.active || self.pull.active;
         if self.silent && !forcing {
@@ -1559,6 +1835,7 @@ impl Fd {
                 }
             }
         }
+        self.nonlinear(&g);
 
         let u2 = &self.pol.u2;
         let wb = (u2[n - 2] - 2.0 * u2[n - 1]) * ih2;
@@ -1577,11 +1854,13 @@ impl Fd {
             if !m.is_finite() {
                 // Never expected; keep the core bounded if it happens.
                 self.pol.clear();
+                self.psi = 0.0;
                 self.silent = true;
             } else if m < SILENT_U && !(self.pluck.active || self.tap.active || self.pull.active) {
                 self.quiet_count += 1;
                 if self.quiet_count >= 4 {
                     self.pol.clear();
+                    self.psi = 0.0;
                     self.silent = true;
                     self.quiet_count = 0;
                 }
@@ -1590,6 +1869,177 @@ impl Fd {
             }
         }
         out
+    }
+
+    /// Fingerboard contact and tension modulation on the linear update in `u2`: the scalar
+    /// auxiliary variable (SAV) step. See the type's "Nonlinear forces".
+    fn nonlinear(&mut self, g: &Grid) {
+        let n = g.n;
+        let h = g.h;
+        // Clear what the last step's contact wrote.
+        if self.nl_hi >= self.nl_lo {
+            self.gv[self.nl_lo..=self.nl_hi].fill(0.0);
+            self.rc[self.nl_lo..=self.nl_hi].fill(0.0);
+        }
+        self.psi_loss = 0.0;
+        let p = self.pluck_dir;
+        let (mut lo, mut hi) = (usize::MAX, 0usize);
+        let mut v = 0.0;
+        let u1 = &self.pol.u1;
+        if self.gap_m.is_finite() {
+            // Penetration eta = -p u - gap; V = h sum K/(alpha+1) [eta]+^(alpha+1).
+            let (ga, gb, gm) = (self.gap_a, self.gap_b, self.gap_m);
+            let (sb, xp, rf, ge) = (self.gap_sb, self.gap_xp, self.gap_rf, self.gap_e);
+            let (kb, beta) = (BOARD_K, BOARD_BETA);
+            // The scale applies at the stopping point (finger or nut) and fades to the real
+            // clearance (scale 1) over BOARD_SCALE_SPAN_M toward the bridge.
+            let (xs, mf, isp) = (xp * ge, gm.max(1.0), 1.0 / BOARD_SCALE_SPAN_M);
+            let mo_n = gm * BOARD_OPEN_SCALE;
+            for (l, (&r, &ul)) in self
+                .rel
+                .iter()
+                .zip(u1.iter())
+                .enumerate()
+                .take(self.c_hi + 1)
+                .skip(self.c_lo)
+            {
+                let x = l as f64 * h;
+                let open = ga + gb * x + r;
+                let mo = mo_n + (mf - mo_n) * (x * isp).min(1.0);
+                let gap = if ge > 0.0 {
+                    let m = gm + (mf - gm) * ((x - xs).max(0.0) * isp).min(1.0);
+                    let stopped = ((sb * (x - xp)).max(0.0) + r - rf).max(0.0);
+                    mo * open + (m * stopped - mo * open) * ge
+                } else {
+                    mo * open
+                };
+                let eta = -p * ul - gap;
+                if eta > 0.0 {
+                    let e_a = eta * eta.sqrt(); // eta^1.5
+                    v += eta * e_a;
+                    self.gv[l] = -p * kb * e_a;
+                    self.rc[l] = p * p * beta * kb * e_a;
+                    lo = lo.min(l);
+                    hi = l;
+                }
+            }
+            v *= h * kb / (BOARD_ALPHA + 1.0);
+        }
+        let ea = TM_EA_MAX_N * self.tmod;
+        let mut tmc = 0.0;
+        if ea > 0.0 {
+            // Kirchhoff-Carrier: dT = EA / (2 L) int u_x^2, V = EA / (8 L) (int u_x^2)^2.
+            let mut pq = 0.0;
+            for l in 0..n {
+                let d = u1[l + 1] - u1[l];
+                pq += d * d;
+            }
+            pq /= h;
+            let ls = self.tm_len;
+            v += ea / (8.0 * ls) * pq * pq;
+            // dV/du_l = -h (EA / 2L) pq dxx u_l; the gradient below is per unit length.
+            tmc = -ea / (2.0 * ls) * pq;
+        }
+        let st = (2.0 * v + SAV_EPS).sqrt();
+        // psi stands for +sqrt(2V). The update can carry it below zero (a hard release
+        // overshoots), and a negative psi turns every force it scales around: the board then
+        // pulls the string in and holds it there. Flipping the sign keeps psi^2, so the
+        // energy is unchanged.
+        self.psi = self.psi.abs();
+        // Dissipative-only drift correction: psi is pulled toward sqrt(2V) only when that
+        // makes |psi| smaller, so it can never add energy.
+        if self.psi.abs() > st {
+            let old = self.psi;
+            self.psi += (st - self.psi) * self.psi_pull;
+            self.psi_loss = 0.5 * (old * old - self.psi * self.psi);
+        }
+        // Contact points (gv, rc non-zero) are clo..=chi; tension modulation reaches every
+        // interior point.
+        let (clo, chi) = if hi >= lo { (lo, hi) } else { (1, 0) };
+        (self.nl_lo, self.nl_hi) = (clo, chi);
+        let (lo, hi) = if ea > 0.0 { (1, n - 1) } else { (clo, chi) };
+        if hi < lo {
+            return;
+        }
+        let is = 1.0 / st;
+        let ts = tmc * is;
+        let ra = g.rho_a;
+        let kr = g.k * g.k / ra;
+        let bk = g.k / (2.0 * ra);
+        let p = &mut self.pol;
+        let (u0, u2, w1) = (&p.u0[..=n], &mut p.u2[..=n], &p.w1[..=n]);
+        let idn = &self.idn[..=n];
+        // g_l = (contact gradient + tension gradient) / sqrt(2V + eps); c_l = k^2 / (rho A)
+        // over the point's implicit denominator. Pass 1 sums <g, u*>, <g, u^{n-1}> and
+        // <g, c g>; pass 2 applies u -= c g lambda.
+        let (mut s_star, mut s_0, mut gg) = (0.0, 0.0, 0.0);
+        // Tension-only stretches (no contact): branch-free.
+        let tm_sums = |a: usize, b: usize, u2: &[f64]| {
+            let (mut x, mut y, mut z) = (0.0, 0.0, 0.0);
+            if ts != 0.0 && b > a {
+                for ((&w, &d), (&v2, &v0)) in w1[a..b]
+                    .iter()
+                    .zip(&idn[a..b])
+                    .zip(u2[a..b].iter().zip(&u0[a..b]))
+                {
+                    let gl = ts * w;
+                    x += gl * v2;
+                    y += gl * v0;
+                    z += kr * d * gl * gl;
+                }
+            }
+            (x, y, z)
+        };
+        let has_c = chi >= clo;
+        let (a0, b0) = (lo, if has_c { clo } else { hi + 1 });
+        let (a1, b1) = (if has_c { chi + 1 } else { hi + 1 }, hi + 1);
+        for (a, b) in [(a0, b0), (a1, b1)] {
+            let (x, y, z) = tm_sums(a, b, u2);
+            s_star += x;
+            s_0 += y;
+            gg += z;
+        }
+        if has_c {
+            for l in clo..=chi {
+                let gl = self.gv[l] * is + ts * w1[l];
+                let rc = self.rc[l];
+                let c = if rc > 0.0 {
+                    // Contact damping, implicit like every other damping: one division.
+                    let d = 1.0 / idn[l];
+                    let bc = rc * bk;
+                    u2[l] = (d * u2[l] + bc * u0[l]) / (d + bc);
+                    kr / (d + bc)
+                } else {
+                    kr * idn[l]
+                };
+                self.cv[l] = c;
+                s_star += gl * u2[l];
+                s_0 += gl * u0[l];
+                gg += c * gl * gl;
+            }
+        }
+        s_star *= h;
+        s_0 *= h;
+        gg *= h;
+        // Solve the rank-one coupling for s = <g, u^{n+1}>; mu_t+ psi = psi + (s - s_0) / 4.
+        let psi = self.psi;
+        let s = (s_star - gg * psi + 0.25 * gg * s_0) / (1.0 + 0.25 * gg);
+        let lam = psi + 0.25 * (s - s_0);
+        if ts != 0.0 {
+            let tl = kr * ts * lam;
+            for (a, b) in [(a0, b0), (a1, b1)] {
+                for ((v2, &w), &d) in u2[a..b].iter_mut().zip(&w1[a..b]).zip(&idn[a..b]) {
+                    *v2 -= tl * d * w;
+                }
+            }
+        }
+        if has_c {
+            for l in clo..=chi {
+                let gl = self.gv[l] * is + ts * w1[l];
+                u2[l] -= self.cv[l] * gl * lam;
+            }
+        }
+        self.psi = psi + 0.5 * (s - s_0);
     }
 
     /// Energy balance for the step just computed (`u2` = u^{n+1}, `u1` = u^n, `u0` = u^{n-1}).
@@ -1611,12 +2061,15 @@ impl Fd {
         let mut q1 = 0.0;
         let mut pin = 0.0;
         let mut wk = 0.0;
+        let mut s_prev = 0.0;
         for l in 0..n {
             let a = (u2[l + 1] - u2[l]) / h;
             let b = (u1[l + 1] - u1[l]) / h;
             pot_t += a * b;
             let vp = ((u2[l + 1] - u1[l + 1]) - (u2[l] - u1[l])) / (k * h);
             s_term += vp * vp;
+            let vq = ((u1[l + 1] - u0[l + 1]) - (u1[l] - u0[l])) / (k * h);
+            s_prev += vq * vq;
             let dc = ((u2[l + 1] - u0[l + 1]) - (u2[l] - u0[l])) / (2.0 * k * h);
             q1 += dc * dc;
         }
@@ -1626,16 +2079,19 @@ impl Fd {
             pot_b += wv(u2, l) * wv(u1, l);
             pot_k += self.kk[l] * (u2[l] * u2[l] + u1[l] * u1[l]);
             let dc = (u2[l] - u0[l]) / (2.0 * k);
-            q += (2.0 * self.s0_used * ra + self.rr[l]) * dc * dc;
+            q += (2.0 * self.s0_used * ra + self.rr[l] + self.rc[l]) * dc * dc;
             pin += self.fbuf[l] * dc;
             wk += (self.kk[l] - self.energy.kk_prev[l]) * (u1[l] * u1[l] + u0[l] * u0[l]);
         }
         let hn = 0.5 * ra * h * kin + 0.5 * TENSION_N * h * pot_t + 0.5 * ei * h * pot_b
             - 0.5 * self.s1 * ra * h * k * s_term
-            + 0.25 * h * pot_k;
-        let dq = k * h * (q + 2.0 * self.s1 * ra * q1);
+            + 0.25 * h * pot_k
+            + 0.5 * self.psi * self.psi;
+        let dq = k * h * (q + 2.0 * self.s1 * ra * q1) + self.psi_loss;
         let dp = k * h * pin;
-        let dw = 0.25 * h * wk;
+        // Work by time-varying contact stiffness, and by a change of s1 between steps (the
+        // energy's s1 term moves with it).
+        let dw = 0.25 * h * wk - 0.5 * (self.s1 - self.s1_prev) * ra * h * k * s_prev;
         let e = &mut self.energy;
         if e.have_prev {
             let res = hn - e.h_prev - (dw - dq + dp);
@@ -1666,8 +2122,27 @@ impl Tunable for Fd {
             CoreParam::Brightness => {
                 self.bright_scale = (value / REF_BRIGHT_S).clamp(0.05, 8.0);
             }
+            CoreParam::Interference => {
+                self.fbi = value.clamp(0.0, 1.0);
+                return;
+            }
+            CoreParam::PluckDir => {
+                self.pluck_dir = value.clamp(0.0, 1.0);
+                return;
+            }
+            CoreParam::TensionMod => {
+                self.tmod = value.clamp(0.0, 1.0);
+                return;
+            }
         }
         self.update_losses();
+    }
+
+    fn burst_gain(&self, since_note_off_s: f64) -> f64 {
+        // Lowered by BURST_OFF_DB right after a note-off, back to full over BURST_OFF_S.
+        let r = (since_note_off_s / BURST_OFF_S).clamp(0.0, 1.0);
+        let r = if r.is_nan() { 1.0 } else { r };
+        BURST_GAIN * (BURST_OFF_DB * (1.0 - r) / 20.0 * std::f64::consts::LN_10).exp()
     }
 }
 
@@ -1687,6 +2162,22 @@ impl StringCore for Fd {
         self.idn = vec![0.0; g.n + 1];
         self.fbuf = vec![0.0; g.n + 1];
         self.energy.kk_prev = vec![0.0; g.n + 1];
+        self.rel = (0..=g.n)
+            .map(|l| {
+                let x = l as f64 * g.h / BOARD_END_M;
+                if x < 1.0 {
+                    BOARD_RELIEF_M * 4.0 * x * (1.0 - x)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        self.gv = vec![0.0; g.n + 1];
+        self.cv = vec![0.0; g.n + 1];
+        self.rc = vec![0.0; g.n + 1];
+        self.psi_pull = 1.0 - (-1.0 / (SAV_PULL_S * sample_rate)).exp();
+        self.pad_up = 1.0 / (PAD_RISE_S * sample_rate);
+        self.pad_down = 1.0 / (PAD_FALL_S * sample_rate);
         self.damp_k = 1.0 - (-1.0 / (DAMP_SMOOTH_S * sample_rate)).exp();
         self.update_losses();
         self.reset();
@@ -1702,6 +2193,16 @@ impl StringCore for Fd {
         self.kk.iter_mut().for_each(|x| *x = 0.0);
         self.rr.iter_mut().for_each(|x| *x = 0.0);
         self.fbuf.iter_mut().for_each(|x| *x = 0.0);
+        self.gv.iter_mut().for_each(|x| *x = 0.0);
+        self.cv.iter_mut().for_each(|x| *x = 0.0);
+        self.rc.iter_mut().for_each(|x| *x = 0.0);
+        self.nl_lo = 1;
+        self.nl_hi = 0;
+        self.psi = 0.0;
+        self.psi_loss = 0.0;
+        self.pad = 0.0;
+        self.s1 = self.s1_open;
+        self.s1_prev = self.s1_open;
         self.damp_from = 0.0;
         self.damp_to = 0.0;
         self.damp_i = 0;
@@ -1709,6 +2210,8 @@ impl StringCore for Fd {
         self.lifting = false;
         self.muted = false;
         self.pluck = Force::default();
+        self.pending_pluck = None;
+        self.strip_snap = false;
         self.tap = Force::default();
         self.pull = Force::default();
         self.silent = true;
@@ -1742,7 +2245,6 @@ impl StringCore for Fd {
             Gesture::Pluck {
                 force, pos, load_s, ..
             } => {
-                let Some(grid) = self.g else { return };
                 let force = if force.is_finite() {
                     force.clamp(0.0, 1.0) as f64
                 } else {
@@ -1763,23 +2265,12 @@ impl StringCore for Fd {
                     self.muted = false;
                     self.set_damp_target(0.0, 0.0);
                 }
-                let ls = self.sounding_length();
-                let centre = LENGTH_M - pos * ls;
-                // Keep the finger on the sounding segment: off the bridge and clear of the
-                // stopping finger's bump.
-                let room = (pos * ls).min((1.0 - pos) * ls - grid.width).max(0.0);
-                let width = PLUCK_WIDTH_M.min(2.0 * room);
-                let gain_db = table_at(&PLUCK_GAIN_DB[self.string], self.stop_semis());
-                let gain = 10f64.powf(gain_db / 20.0);
-                let f = &mut self.pluck;
-                f.place(&grid, centre, width);
-                f.kind = ForceKind::Pluck;
-                f.amp = PLUCK_MAX_N * force * gain;
-                f.n_up = ((load * self.fs).round() as u32).max(1);
-                f.n_down = ((PLUCK_RELEASE_S * self.fs).round() as u32).max(1);
-                f.t = 0;
-                f.active = force > 0.0;
-                if f.active {
+                // Placed at the next tick, once every gesture of this sample is in: the
+                // interpreter sends a pluck before the finger that stops the new note, and a
+                // pluck placed against the previous note's finger lands in the wrong place
+                // (round-5 bug: up to 17 dB quiet after a high note on the same string).
+                self.pending_pluck = Some((force, pos, load));
+                if force > 0.0 {
                     self.silent = false;
                 }
             }
