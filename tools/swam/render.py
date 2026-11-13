@@ -88,6 +88,46 @@ def warm_up(engine: daw.RenderEngine, swam, expression: int) -> None:
     tmp.unlink()
 
 
+# Factory presets, as the parameter texts they show (from the preset XML under SWAM's
+# Resources/Presets/Factory; only the differences from Init that matter for dry pizzicato).
+PRESETS = {
+    "walking-bass": {
+        24: "TORINO V3",  # Instrument (irSelected 2)
+        4: 0.14,  # Bow/Pizz Position
+        35: 0.40,  # Open Strings
+        36: "ON",  # EQ Enabled
+        38: -3.6,  # EQ Mid Gain, dB (mid frequency stays 650.5 Hz)
+    }
+}
+
+
+def _number(text: str) -> float:
+    return float(text.split()[0])
+
+
+def set_by_text(swam, index: int, want: str | float) -> str:
+    """Set a parameter to the normalised value whose displayed text is `want`."""
+    if isinstance(want, str):
+        for i in range(101):
+            swam.set_parameter(index, i / 100)
+            if swam.get_parameter_text(index).strip().upper() == want.upper():
+                return swam.get_parameter_text(index)
+        raise ValueError(f"parameter {index} never shows {want!r}")
+    lo, hi = 0.0, 1.0
+    for _ in range(30):
+        mid = (lo + hi) / 2
+        swam.set_parameter(index, mid)
+        if _number(swam.get_parameter_text(index)) < want:
+            lo = mid
+        else:
+            hi = mid
+    swam.set_parameter(index, hi)
+    got = swam.get_parameter_text(index)
+    if abs(_number(got) - want) > 0.051:
+        raise ValueError(f"parameter {index} shows {got!r}, wanted {want}")
+    return got
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("midi", type=Path)
@@ -114,6 +154,11 @@ def main() -> int:
         metavar="INDEX=VALUE",
         help="set a raw SWAM parameter (0..1), repeatable",
     )
+    ap.add_argument(
+        "--preset",
+        choices=sorted(PRESETS),
+        help="apply a factory preset's settings (still dry unless --wet)",
+    )
     ap.add_argument("--list-params", action="store_true")
     ap.add_argument("--sr", type=int, default=48000)
     a = ap.parse_args()
@@ -134,6 +179,10 @@ def main() -> int:
     if not a.wet:
         swam.set_parameter(P_EARLY_REFLECTIONS, 0.0)
         swam.set_parameter(P_REVERB_MIX, 0.0)
+    if a.preset:
+        for index, want in PRESETS[a.preset].items():
+            got = set_by_text(swam, index, want)
+            print(f"preset {a.preset}: {swam.get_parameter_name(index)} = {got}")
     for kv in a.set:
         k, v = kv.split("=")
         swam.set_parameter(int(k), float(v))
