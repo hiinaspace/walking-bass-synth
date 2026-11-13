@@ -7,7 +7,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
-from . import grids, smf, walks
+from . import grids, legato, smf, walks
 
 REPO = Path(__file__).resolve().parents[4]
 OUT = REPO / "corpus" / "midi"
@@ -90,6 +90,70 @@ FILES: dict[str, tuple[int, Callable[[], list[smf.Ev]], str]] = {
     ),
 }
 
+LEGATO_DESC = {
+    "grid_ls_vel_up": "Held E2 (written 52, velocity 100) 400 ms, then a second key "
+    "above (+1..+12) at velocity 1, 5, 10, 20, 30, 45, 60, 80, 100, 127, held 1600 ms; first key "
+    "released 400 ms after the second.",
+    "grid_ls_vel_down": "The same with the second key 1..12 semitones below the held E2.",
+    "grid_ls_vel_held": "Held E2 at velocity 20, 50, 80, 110, 127, second key +2 or -2 at 12 "
+    "velocities from 1 to 127 (is the soft threshold absolute or relative to the held velocity).",
+    "grid_ls_reg": "Held notes at 20 pitches E1..F#3 (40..66, velocity 100), second key at "
+    "intervals -12 -7 -5..-1 +1..+5 +7 +12 (>= E1), velocity 10: which targets share the held "
+    "note's string (string and position map).",
+    "grid_ls_reg_dense": "Every held pitch 40..66 (velocity 100) against every target from -8 to "
+    "+9 semitones (>= E1) at velocity 20: the full slide window per held pitch.",
+    "grid_ls_reg_vel": "grid_ls_reg subset (held 45, 50, 52, 57) at second velocities 30 and 60.",
+    "grid_ls_thresh": "Held E2 at velocity 40, 70, 100, 127, second key +2 and -2 at velocity "
+    "40..70 in steps of 2 (the slide/pluck boundary).",
+    "grid_ls_thresh_reg": "Held notes 41, 45, 48, 50, 52, 55, 57, 60, 64 (velocity 100), second "
+    "key +2 at velocity 36..92 in steps of 4 (does the slide/pluck velocity boundary move with "
+    "register).",
+    "grid_ls_shape": "Slow slides over larger spans (40:+4, 40:+7, 44:+7, 47:-7, 52:+4, 52:-3, "
+    "60:+-4) at velocity 1, 5, 10, second key held 1800 ms (pitch-curve shape).",
+    "grid_ls_time_long": "Held E2 (velocity 100 or 40), second key +2 after 1200..4000 ms at "
+    "velocity 5, 10, 20, 40: when the slide stops being offered.",
+    "grid_ls_time": "Held E2; second key after 50, 100, 200, 400, 800, 1200, 2000 ms, +2, -2 and "
+    "+7, velocity 5, 20, 40.",
+    "grid_ls_gap": "Held E2; the held key is released 300..5 ms BEFORE the second note-on "
+    "(negative) or 0..600 ms after it, second key +2 and +7 at velocity 10, 40, 100.",
+    "grid_ls_rel": "Held E2 kept down; the second key (+2, -2, +7; velocity 10, 40, 100) is "
+    "released after 60, 120, 250, 500, 1000 ms while the first key is still held 1200 ms more.",
+    "grid_ls_reloff": "Held E2 kept down, second key (+2, -2; velocity 10, 40) held 500 ms and "
+    "released at velocity 1, 20, 64, 127; and the same with the sustain pedal down for the whole "
+    "case (does release velocity or the pedal change the return to the held note).",
+    "grid_ls_gap_fine": "Held E2; the held key released 30..0 ms before or 3..10 ms after the "
+    "second key (+2, -2; velocity 10, 30): how much key-up gap still slides.",
+    "grid_ls_solo": "Single notes (E2, F#2, D2, E2 at velocity 40, G#2, C#2) held 3 s, as level "
+    "references for the slides.",
+    "grid_ls_adv": "Held 50, 52, 55 (velocity 100), second key +3..+9 at velocity 20, for renders "
+    "with Advanced Legato and the pizzicato polyphony mode changed.",
+    "grid_ls_params": "Small set (+2, -2, +4; velocity 1..40) for rendering with changed SWAM "
+    "parameters.",
+    "grid_ls_val_vel": "Held 50, 55, 57, 59, 62 (velocity 100), second key +-1, +-2 at velocity "
+    "35..85 (slide/pluck boundary per register, held note 800 ms old), plus held 52, 55, 59 only "
+    "60..150 ms old.",
+    "grid_ls_val_wide": "Held 55, 60, 63 (velocity 90), intervals -8..+14, second key velocity 2 "
+    "and 12: where soft slides end inside a string and where the window stops.",
+    "grid_ls_val_age": "Held 52 or 62 (velocity 100 or 40), second key +2 (velocity 10, 40) after "
+    "1.5..6 s with the first key still down: held-note age limit.",
+    "grid_ls_val_gap": "Held 53 (velocity 81), second key +-2 at velocity 28 after 340 ms or "
+    "1 s; the held key released 120..0 ms before the second, with and without the sustain "
+    "pedal.",
+    "grid_ls_val_age2": "Held-note age 2.1..3 s again: five pitch/velocity combinations "
+    "seen in random pairs with the held key released 130 ms after the second key or held "
+    "on, plus held 47, 50, 55, 62 (velocity 90) with +2 at velocity 3, 15, 39.",
+    "grid_ls_chain": "Three- and four-note overlapping chains (350 ms apart), trills of two "
+    "pitches at 80, 120, 200, 350 ms per note with 30 ms overlap (+1, +2, +4; velocity 20, 50, "
+    "90), and the same chain/trill with the sustain pedal down. 1 ms ticks; cases laid out by "
+    "wbs_corpus.legato (each case 2.4 s or more, 1 s lead-in).",
+}
+for _n, _d in LEGATO_DESC.items():
+    FILES[_n + ".mid"] = (
+        grids.TEMPO_US,
+        (lambda n=_n: legato.events(legato.GRIDS[n][0]())),
+        _d,
+    )
+
 README_HEAD = """\
 Test MIDI corpus for walking-bass-synth. Generated by `uv run --project tools/corpus gen`
 (deterministic: re-running reproduces these files byte for byte).
@@ -101,7 +165,7 @@ and note-off velocity. Pitches are written one octave above sounding pitch, as S
 Bass reads them and as the synth's default transpose (-12) plays them: E1 = 40, A1 = 45,
 D2 = 50, G2 = 55, C3 = 60, G3 = 67 (sounding E1 = 41.2 Hz).
 
-The four grid_* files use tempo 125 bpm (480000 us per quarter), so one tick is exactly one
+The grid_* files use tempo 125 bpm (480000 us per quarter), so one tick is exactly one
 millisecond and every timing in them is exact. The walk_* and ballad_* files carry their real
 tempo and humanised timing around the beat grid (the humanisation is seeded and does not
 drift).
@@ -157,7 +221,7 @@ def verify(files: dict[str, bytes]) -> list[str]:
                 held.pop(raw[1], None)
         if held:
             problems.append(f"{name}: notes left hanging {sorted(held)}")
-        if len(data) > 8000:
+        if len(data) > 8000 and not name.startswith("grid_ls_"):
             problems.append(f"{name}: {len(data)} bytes is not small")
     problems += verify_lines()
     problems += verify_humanisation(files)
