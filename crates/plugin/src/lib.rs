@@ -44,14 +44,12 @@ pub struct WalkingBassParams {
     pub brightness: FloatParam,
     #[id = "pluckpos"]
     pub pluck_pos: FloatParam,
-    #[id = "legmax"]
-    pub legato_max: IntParam,
-    #[id = "legmarg"]
-    pub legato_margin: FloatParam,
-    #[id = "hammer"]
-    pub hammer_vel: FloatParam,
-    #[id = "slidemax"]
-    pub slide_max: FloatParam,
+    /// Firmest MIDI velocity of a second key that slides (SWAM: 51).
+    #[id = "legvel"]
+    pub legato_vel: IntParam,
+    /// Scales every slide time (1 = SWAM's).
+    #[id = "slidescale"]
+    pub slide_scale: FloatParam,
     #[id = "reldepth"]
     pub release_depth: FloatParam,
     #[id = "velcurve"]
@@ -100,20 +98,6 @@ fn seconds(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
     .with_value_to_string(formatters::v2s_f32_rounded(2))
 }
 
-fn millis(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
-    FloatParam::new(
-        name,
-        default,
-        FloatRange::Skewed {
-            min,
-            max,
-            factor: FloatRange::skew_factor(-1.0),
-        },
-    )
-    .with_unit(" ms")
-    .with_value_to_string(formatters::v2s_f32_rounded(0))
-}
-
 impl Default for WalkingBassParams {
     fn default() -> Self {
         let ip = dsp::InterpParams::default();
@@ -155,23 +139,21 @@ impl Default for WalkingBassParams {
                 )
                 .with_smoother(SmoothingStyle::Linear(30.0)),
             ),
-            legato_max: IntParam::new(
-                "Legato max interval",
-                ip.legato_max_semis as i32,
-                IntRange::Linear { min: 0, max: 12 },
+            legato_vel: IntParam::new(
+                "Legato max velocity",
+                ip.legato_max_vel.round() as i32,
+                IntRange::Linear { min: 0, max: 127 },
+            ),
+            slide_scale: FloatParam::new(
+                "Slide time scale",
+                ip.slide_scale,
+                FloatRange::Skewed {
+                    min: 0.25,
+                    max: 4.0,
+                    factor: FloatRange::skew_factor(-1.5),
+                },
             )
-            .with_unit(" st"),
-            legato_margin: percent(FloatParam::new(
-                "Legato velocity margin",
-                ip.legato_vel_margin,
-                FloatRange::Linear { min: 0.0, max: 0.5 },
-            )),
-            hammer_vel: percent(FloatParam::new(
-                "Hammer-on velocity",
-                ip.hammer_vel,
-                FloatRange::Linear { min: 0.0, max: 1.0 },
-            )),
-            slide_max: millis("Slide time max", ip.slide_max_s * 1000.0, 30.0, 1000.0),
+            .with_value_to_string(formatters::v2s_f32_rounded(2)),
             release_depth: percent(FloatParam::new(
                 "Release velocity depth",
                 ip.release_vel_depth,
@@ -266,10 +248,8 @@ impl WalkingBass {
             (Param::Decay, step(&p.decay)),
             (Param::Brightness, step(&p.brightness)),
             (Param::PluckPos, step(&p.pluck_pos)),
-            (Param::LegatoMaxSemis, p.legato_max.value() as f64),
-            (Param::LegatoVelMargin, p.legato_margin.value() as f64),
-            (Param::HammerVel, p.hammer_vel.value() as f64),
-            (Param::SlideTimeMax, p.slide_max.value() as f64 / 1000.0),
+            (Param::LegatoVel, p.legato_vel.value() as f64),
+            (Param::SlideScale, p.slide_scale.value() as f64),
             (Param::ReleaseVelDepth, p.release_depth.value() as f64),
             (Param::VelocityCurve, p.velocity_curve.value() as f64),
             (Param::GhostVel, p.ghost_vel.value() as f64),
@@ -503,13 +483,11 @@ impl ClapPlugin for WalkingBass {
                 page.add_param(&p.brightness);
                 page.add_param(&p.pluck_pos);
                 page.add_param(&p.velocity_curve);
-                page.add_param(&p.slide_max);
+                page.add_param(&p.slide_scale);
                 page.add_param(&p.release_depth);
             });
             section.add_page("Playing", |page| {
-                page.add_param(&p.legato_max);
-                page.add_param(&p.legato_margin);
-                page.add_param(&p.hammer_vel);
+                page.add_param(&p.legato_vel);
                 page.add_param(&p.ghost_vel);
                 page.add_param(&p.cc11_depth);
                 page.add_param(&p.pedal_mode);

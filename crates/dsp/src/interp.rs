@@ -1,39 +1,50 @@
 //! The interpreter: MIDI keys and velocities in, bass-player [`Gesture`]s out.
 //!
-//! Rule table (see `docs/architecture.md`, which also has the gestures each rule sends):
+//! It plays overlapping keys the way SWAM Double Bass does (measured from outside,
+//! `docs/swam-measurements.md`, "Proposed interpreter rule"). Rule table (the gestures each
+//! rule sends are in `docs/architecture.md`):
 //!
 //! | Situation | What the bass player does |
 //! |---|---|
-//! | Note on, nothing held | Stop the note on its string (string choice below), pluck after `pluck_delay_s` |
-//! | Note on while another is held, interval <= `legato_max_semis`, velocity below the reference velocity by `legato_vel_margin`, pitch reachable on the sounding string | Legato on the sounding string, no pluck: hammer-on (up), pull-off onto a new finger (down) or slide |
-//! | Note on while another is held, otherwise | Stop and pluck, as with nothing held |
-//! | Note off, another key still held | Back to the most recent held key: pull-off (down) or hammer-on (up) on the sounding string, or a left-hand tap on its own string when it cannot be reached there |
+//! | Note on, nothing held (or the held key went up more than `legato_grace_s` earlier) | Stop the note on its home string ([`pluck_string`]), pluck after `pluck_delay_s` |
+//! | Note on over a held key that is younger than `near_simult_s` | The same: a new pluck |
+//! | Note on over a held key, inside the held string's window ([`SLIDE_WINDOW_SEMIS`]), velocity <= `legato_max_vel` | Slide the sounding finger, no pluck, over the slide time law ([`slide_time`]); from [`WIDE_SEMIS`] up and above `wide_slide_max_vel`: a jump ([`JUMP_S`]) |
+//! | Note on over a held key, firm (velocity > `legato_max_vel`) | A new pluck on its home string |
+//! | Note on over a held key, outside the window, soft | A new note on its home string: a pluck at its own velocity (never a ghost note) |
+//! | A plucked note on another string over a held key, at a [`layers`] interval (4th, 5th, minor 7th, octave, 11 below, 14 and more) | The held string rings on (a double stop) until its key is released; at other intervals it is damped |
+//! | Note off of the sounding key, the key below still held on the same string | The finger slides back over the return time ([`return_time`]) |
+//! | Note off of the sounding key, the key below still ringing on its own string (a double stop) | `Damp` the released note's string; the line is back on the held one |
+//! | Note off of the sounding key, the key below on another string, damped | Nothing: the released note rings on while a key is held (SWAM) |
+//! | Note off of a double stop's lower key | `Damp` its string |
 //! | Note off, nothing held | `Damp` the sounding string (release velocity only with `release_vel_depth` > 0) |
-//! | CC64 | per [`PedalMode`] (default let ring, as SWAM does) |
+//! | CC64 | per [`PedalMode`] (default let ring, as SWAM does; it never changes a legato decision) |
 //! | CC11 | scales pluck force of following notes (`cc11_depth`, default 0) |
 //!
 //! Pitch: the sounding note is the MIDI key plus `transpose` (default -12, SWAM's convention:
-//! key 40 is the open E string, E1). Notes below E1 play the open E string.
+//! key 40 is the open E string, E1). Keys below E1 are ignored (SWAM is silent there and they
+//! do not count as held).
 //!
-//! String choice: a plucked note goes on the highest string whose open note is at or below it
-//! (the lowest position, [`pluck_string`]). A legato note stays on the sounding string when it
-//! is reachable there (at or above the open note and at most [`LEGATO_REACH_SEMIS`] above it);
-//! otherwise it is plucked on its own string. The instrument is monophonic: when a plucked note
-//! lands on another string, the previous string is damped, with the pedal down too (SWAM
-//! replaces the old note).
+//! String choice: a plucked note goes on its home string ([`pluck_string`]): the highest
+//! string on which it is at least [`HOME_MIN_SEMIS`] above the open note, else the E string
+//! (SWAM: written 40..49 on E, 50..54 on A, 55..59 on D, 60 and up on G). A slide stays on the
+//! string the held note is on, inside that string's window, so the decision and the fingering
+//! agree. The line is monophonic: when a plucked note lands on another string, the previous
+//! string is damped (`string_change_damp`), with the pedal down too, except for a double stop
+//! over a still-held key (`layer_double_stops`, [`layers`]).
 //!
 //! Fingers: each string has [`FINGERS`] persistent finger slots. Every contact is owned by the
 //! key that put it there; a key only ever moves or lifts its own fingers, on its own string, so
 //! releasing one key can never silence or retarget another string.
 //!
-//! Interpretation choices that the table leaves open (all are parameters or named constants):
-//! - The "held note's velocity" a legato note is compared against is the velocity of the
-//!   pluck that is currently sounding, so a chain of legato notes is compared with the note
-//!   that started it, not with the previous (already soft) legato note.
-//! - A legato note at or above `hammer_vel` is a hammer-on (or, downward, a pull-off onto a new
-//!   lower finger); below it is a slide of the sounding finger whose time goes from
-//!   `slide_min_s` (just under `hammer_vel`) to `slide_max_s` (velocity 0).
-//! - A plucked note below `ghost_vel` is a ghost note (finger pressure < 0.5).
+//! Interpretation choices that the measurements leave open (all are parameters or named
+//! constants):
+//! - The window is the one of the string the held note is actually on (for a plucked note
+//!   that is its home string, as in SWAM's rule; a slid note keeps its string).
+//! - A key that comes back on top after the key above it was released on another string is
+//!   silent (the released note rings instead); a note over it is decided as with nothing held.
+//! - A plucked note below `ghost_vel` (default 0: off, as SWAM) is a ghost note (finger
+//!   pressure < 0.5), except a soft new note over a held key, which is an ordinary pluck at
+//!   its velocity.
 //! - A new plucked note replaces a pluck that is scheduled but not yet played.
 //! - CC120 (all sound off) mutes every string, CC123 (all notes off) damps every string.
 //!
@@ -46,7 +57,7 @@
 //!
 //! The interpreter is causal, deterministic and allocation-free.
 
-use crate::gesture::{FINGERS, FingerTarget, Gesture, OPEN_NOTE, STRINGS};
+use crate::gesture::{FINGERS, FingerTarget, Gesture, OPEN_NOTE, STRINGS, travel_for};
 
 /// Timestamped MIDI input. Velocities and values are normalised 0..1.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -66,7 +77,8 @@ pub enum PedalMode {
     /// note ringing with its natural decay; up with no key held starts the note-off damping.
     #[default]
     LetRing,
-    /// While down, every note played over a held key is legato, whatever its velocity.
+    /// While down, every note played over a held key slides (or jumps) when it is inside the
+    /// held string's window, whatever its velocity.
     ForceLegato,
 }
 
@@ -91,24 +103,93 @@ impl PedalMode {
 /// CC64 value (0..127) at or above which the pedal is down; 63 counts as up.
 pub const PEDAL_THRESHOLD: f32 = 64.0;
 
-/// Highest stop (semitones above the open string) a legato note may move to on the sounding
-/// string: about the end of the fingerboard. Above it the note is plucked instead.
-pub const LEGATO_REACH_SEMIS: f32 = 24.0;
+/// Full scale of a MIDI velocity: normalised velocities are multiplied by this.
+pub const MIDI_VEL_MAX: f32 = 127.0;
 
-/// Impulse of a hammer-on landing (into the board), normalised.
-pub const HAMMER_IMPULSE: [f32; 2] = [0.0, 1.0];
+/// A plucked note goes on the highest string on which it is at least this many semitones
+/// above the open note (else the E string). SWAM: held notes 45..49 written belong to E,
+/// 50 to A, 55 to D, 60 to G.
+pub const HOME_MIN_SEMIS: i32 = 5;
 
-/// Impulse of a pull-off (the finger drags the string sideways as it leaves), normalised.
-pub const PULL_OFF_IMPULSE: [f32; 2] = [0.6, 0.0];
+/// Per string (E, A, D, G): the lowest and highest stop, in semitones above the open string,
+/// that a slide from a note on that string may reach. SWAM, in written pitch: E 40..51,
+/// A 49..56, D 54..61, G 59..78 (the top of G was not found; 74 was reached).
+pub const SLIDE_WINDOW_SEMIS: [(i32, i32); STRINGS] = [(0, 11), (4, 11), (4, 11), (4, 23)];
+
+/// In-window intervals of at least this many semitones slide only when the second key is at
+/// or below `wide_slide_max_vel`; firmer (up to `legato_max_vel`) they jump.
+pub const WIDE_SEMIS: i32 = 5;
+
+/// Time of a jump: the pitch steps in about this long, with no new attack (SWAM: 40 to 80 ms).
+pub const JUMP_S: f32 = 0.045;
+
+/// Shortest slide (SWAM: never under 40 to 50 ms near the velocity line).
+pub const SLIDE_FLOOR_S: f32 = 0.045;
+
+/// Slide time at an interval of 2 semitones, by second-key MIDI velocity: (velocity, seconds),
+/// interpolated in log velocity and held flat outside (SWAM, held note 52 at velocity 100).
+pub const SLIDE_T2: [(f32, f32); 6] = [
+    (1.0, 0.534),
+    (5.0, 0.347),
+    (10.0, 0.228),
+    (20.0, 0.113),
+    (30.0, 0.072),
+    (45.0, 0.047),
+];
+
+/// Slide time relative to an interval of 2, for |interval| 1..=8 semitones.
+pub const SLIDE_INTERVAL_FACTOR: [f32; 8] = [0.66, 1.0, 1.22, 1.40, 1.55, 1.60, 1.67, 1.76];
+
+/// Growth of the interval factor per semitone beyond 8.
+pub const SLIDE_INTERVAL_STEP: f32 = 0.05;
+
+/// Downward slides take this fraction of the upward time at the same interval.
+pub const SLIDE_DOWN_FACTOR: f32 = 0.93;
+
+/// Release velocities (MIDI) at which the return times below were measured (SWAM,
+/// `grid_ls_reloff`, `grid_ls_rel`, held note 52, second note +-2). Interpolated linearly.
+pub const RETURN_RV: [f32; 4] = [1.0, 20.0, 64.0, 127.0];
+
+/// Return to the held key after the second key's release, when the second note was above it
+/// (the pitch comes down), seconds. The value at release velocity 1 is estimated from the
+/// half-way time (0.27 s); the whole return was not seen inside the window.
+pub const RETURN_FROM_ABOVE_S: [f32; 4] = [0.5, 0.112, 0.046, 0.115];
+
+/// The same when the second note was below the held key (the pitch goes up).
+pub const RETURN_FROM_BELOW_S: [f32; 4] = [0.5, 0.116, 0.013, 0.012];
 
 /// How long a finger takes to leave the string.
 pub const FINGER_LIFT_S: f32 = 0.005;
 
-/// How long a pedal press takes to cancel the note-off damping (the finger presses again).
+/// How long a pedal press (or a key caught inside the legato grace) takes to cancel the
+/// note-off damping (the finger presses again).
 pub const CATCH_S: f32 = 0.005;
 
 /// Right-hand mute time for CC120 (all sound off).
 pub const PANIC_MUTE_S: f32 = 0.01;
+
+/// Intervals (semitones, absolute) at which a note plucked on another string over a held key
+/// leaves the held string ringing (a double stop) instead of damping it. SWAM: the held note
+/// keeps its natural decay at 4ths, 5ths, minor 7ths and octaves in both directions and at
+/// every second velocity (`grid_ls_adv` column L, and the old-string level 150 ms after the
+/// second key in 75 random pairs: -3 to -6 dB at these intervals, -8 to -24 dB at 2, 3, 4, 6,
+/// 8, 9, 11 and 13).
+pub const LAYER_INTERVALS: [i32; 4] = [5, 7, 10, 12];
+
+/// The same for downward intervals only: 11 below layers, 11 above damps (SWAM, both grids).
+pub const LAYER_INTERVALS_DOWN: [i32; 1] = [11];
+
+/// From this many semitones apart (two strings or more) the held string always rings on.
+pub const LAYER_WIDE_SEMIS: i32 = 14;
+
+/// Whether a note plucked on another string `iv` semitones from a held key leaves the held
+/// string ringing (see [`LAYER_INTERVALS`]).
+pub fn layers(iv: i32) -> bool {
+    let n = iv.abs();
+    n >= LAYER_WIDE_SEMIS
+        || LAYER_INTERVALS.contains(&n)
+        || (iv < 0 && LAYER_INTERVALS_DOWN.contains(&n))
+}
 
 /// Every threshold and mapping the interpreter uses.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -116,16 +197,28 @@ pub struct InterpParams {
     /// Semitones from the MIDI key to the sounding note (integer, -24..=12). Default -12:
     /// key 40 sounds E1, as SWAM Double Bass.
     pub transpose: i32,
-    /// Largest interval (semitones) that can be played legato from a held key.
-    pub legato_max_semis: f32,
-    /// A note over a held key is legato when its velocity is below the sounding pluck's by this much.
-    pub legato_vel_margin: f32,
-    /// Legato velocity at or above which the note is a hammer-on rather than a slide.
-    pub hammer_vel: f32,
-    /// Slide time for a legato note just below `hammer_vel`.
-    pub slide_min_s: f32,
-    /// Slide time for a legato note at velocity 0.
-    pub slide_max_s: f32,
+    /// Highest MIDI velocity (0..127) of a second key that slides; above it the key plucks.
+    /// SWAM: 51 on every string, whatever the held velocity. 0 = never legato.
+    pub legato_max_vel: f32,
+    /// Highest MIDI velocity at which an in-window interval of [`WIDE_SEMIS`] or more still
+    /// slides; between this and `legato_max_vel` it jumps. SWAM: about 24.
+    pub wide_slide_max_vel: f32,
+    /// Scales every slide time (not the jump, not the floor). 1 = SWAM at its defaults.
+    pub slide_scale: f32,
+    /// A key released at most this long before the next key-down still counts as held
+    /// (SWAM: 5 ms slides, 7 ms plucks).
+    pub legato_grace_s: f32,
+    /// A held key younger than this when the next key goes down does not slide: the new key
+    /// plucks (SWAM: 12 of 12 take pairs under 25 ms plucked; 60 ms slides).
+    pub near_simult_s: f32,
+    /// `Damp` amount on the string a plucked note leaves (1 = the note-off rate).
+    pub string_change_damp: f32,
+    /// A note plucked on another string at a [`layers`] interval while the held key is still
+    /// down leaves the held string ringing until that key is released (SWAM). False: every
+    /// string change damps the old string.
+    pub layer_double_stops: bool,
+    /// Onset time of that damping.
+    pub string_change_s: f32,
     /// Damping time (onset of the note-off damping) at release velocity 0.5, or always when
     /// `release_vel_depth` is 0.
     pub lift_s: f32,
@@ -137,7 +230,10 @@ pub struct InterpParams {
     pub velocity_curve: f32,
     /// Smallest pluck force for any note-on.
     pub min_force: f32,
-    /// Plucked notes below this velocity are ghost notes.
+    /// Plucked notes below this velocity (normalised 0..1) are ghost notes. Default 0 (off):
+    /// SWAM has none; its velocity-1 to -9 notes ring with the normal decay (held-out set:
+    /// -57 dBFS 0.27 s after a velocity-1 key, and they slide like any other held note).
+    /// 0.12 was the default before.
     pub ghost_vel: f32,
     /// How much CC11 can reduce pluck force: scale = 1 - depth * (1 - cc11). Default 0:
     /// SWAM ignores CC11 in pizzicato.
@@ -157,16 +253,19 @@ impl Default for InterpParams {
     fn default() -> Self {
         Self {
             transpose: -12,
-            legato_max_semis: 7.0,
-            legato_vel_margin: 0.15,
-            hammer_vel: 0.4,
-            slide_min_s: 0.03,
-            slide_max_s: 0.2,
+            legato_max_vel: 51.0,
+            wide_slide_max_vel: 24.0,
+            slide_scale: 1.0,
+            legato_grace_s: 0.006,
+            near_simult_s: 0.040,
+            string_change_damp: 1.0,
+            layer_double_stops: true,
+            string_change_s: 0.03,
             lift_s: 0.03,
             release_vel_depth: 0.0,
             velocity_curve: 1.7,
             min_force: 0.01,
-            ghost_vel: 0.12,
+            ghost_vel: 0.0,
             cc11_depth: 0.0,
             pluck_delay_s: 0.002,
             pluck_pos: 0.22,
@@ -185,11 +284,23 @@ impl InterpParams {
             if v.is_finite() { v.clamp(lo, hi) } else { def }
         }
         self.transpose = self.transpose.clamp(-24, 12);
-        self.legato_max_semis = fix(self.legato_max_semis, 0.0, 24.0, d.legato_max_semis);
-        self.legato_vel_margin = fix(self.legato_vel_margin, -1.0, 1.0, d.legato_vel_margin);
-        self.hammer_vel = fix(self.hammer_vel, 0.0, 1.0, d.hammer_vel);
-        self.slide_min_s = fix(self.slide_min_s, 0.001, 2.0, d.slide_min_s);
-        self.slide_max_s = fix(self.slide_max_s, self.slide_min_s, 2.0, d.slide_max_s);
+        self.legato_max_vel = fix(self.legato_max_vel, 0.0, MIDI_VEL_MAX, d.legato_max_vel);
+        self.wide_slide_max_vel = fix(
+            self.wide_slide_max_vel,
+            0.0,
+            MIDI_VEL_MAX,
+            d.wide_slide_max_vel,
+        );
+        self.slide_scale = fix(self.slide_scale, 0.1, 10.0, d.slide_scale);
+        self.legato_grace_s = fix(self.legato_grace_s, 0.0, 0.1, d.legato_grace_s);
+        self.near_simult_s = fix(self.near_simult_s, 0.0, 0.5, d.near_simult_s);
+        self.string_change_damp = fix(
+            self.string_change_damp,
+            0.0,
+            crate::gesture::MAX_DAMP_AMOUNT,
+            d.string_change_damp,
+        );
+        self.string_change_s = fix(self.string_change_s, 0.0, 2.0, d.string_change_s);
         self.lift_s = fix(self.lift_s, 0.001, 2.0, d.lift_s);
         self.release_vel_depth = fix(self.release_vel_depth, 0.0, 1.0, d.release_vel_depth);
         self.velocity_curve = fix(self.velocity_curve, 0.1, 5.0, d.velocity_curve);
@@ -204,23 +315,126 @@ impl InterpParams {
     }
 }
 
-/// The string a plucked note goes on, and its stop in semitones above that open string: the
-/// highest string whose open note is at or below `note` (MIDI note number of the sounding
-/// pitch). Notes below the open E string play it open.
+/// The home string of a plucked note and its stop in semitones above that open string
+/// (`note` is the MIDI number of the sounding pitch): the highest string on which it is at
+/// least [`HOME_MIN_SEMIS`] above the open note, else the E string. Notes below the open E
+/// string play it open.
 pub fn pluck_string(note: i32) -> (u8, f32) {
-    for s in (0..STRINGS).rev() {
-        let open = OPEN_NOTE[s] as i32;
-        if note >= open {
-            return (s as u8, (note - open) as f32);
+    for s in (1..STRINGS).rev() {
+        let semis = note - OPEN_NOTE[s] as i32;
+        if semis >= HOME_MIN_SEMIS {
+            return (s as u8, semis as f32);
         }
     }
-    (0, 0.0)
+    (0, (note - OPEN_NOTE[0] as i32).max(0) as f32)
 }
 
-/// Stop for `note` on string `s` when a legato note can reach it there.
-fn legato_reach(s: u8, note: i32) -> Option<f32> {
-    let semis = (note - OPEN_NOTE[s as usize] as i32) as f32;
-    (0.0..=LEGATO_REACH_SEMIS).contains(&semis).then_some(semis)
+/// Stop for `note` on string `s` when it is inside that string's slide window.
+pub fn in_window(s: u8, note: i32) -> Option<f32> {
+    let semis = note - OPEN_NOTE[s as usize] as i32;
+    let (lo, hi) = SLIDE_WINDOW_SEMIS[s as usize];
+    (lo..=hi).contains(&semis).then_some(semis as f32)
+}
+
+/// Piecewise-linear interpolation in a table of (x, y), flat outside.
+fn interp_table(t: &[(f32, f32)], x: f32) -> f32 {
+    let (first, last) = (t[0], t[t.len() - 1]);
+    if x <= first.0 {
+        return first.1;
+    }
+    if x >= last.0 {
+        return last.1;
+    }
+    for w in t.windows(2) {
+        let ((x0, y0), (x1, y1)) = (w[0], w[1]);
+        if x <= x1 {
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+        }
+    }
+    last.1
+}
+
+/// Slide time (seconds, as SWAM's were measured) for an interval of `interval` semitones
+/// played at MIDI velocity `vs`, before `slide_scale` and the floor: the time at an interval
+/// of 2 for that velocity ([`SLIDE_T2`], in log velocity) times the interval factor, times
+/// [`SLIDE_DOWN_FACTOR`] going down.
+pub fn slide_time_raw(interval: i32, vs: f32) -> f32 {
+    let lv = vs.max(1.0).ln();
+    let mut log_t2 = [(0.0f32, 0.0f32); SLIDE_T2.len()];
+    for (o, &(v, t)) in log_t2.iter_mut().zip(SLIDE_T2.iter()) {
+        *o = (v.ln(), t);
+    }
+    let t2 = interp_table(&log_t2, lv);
+    let n = interval.unsigned_abs() as usize;
+    let g = match n {
+        0 => 0.0,
+        1..=8 => SLIDE_INTERVAL_FACTOR[n - 1],
+        _ => SLIDE_INTERVAL_FACTOR[7] + SLIDE_INTERVAL_STEP * (n - 8) as f32,
+    };
+    let down = if interval < 0 { SLIDE_DOWN_FACTOR } else { 1.0 };
+    t2 * g * down
+}
+
+/// Slide time with the scale and the floor applied.
+pub fn slide_time(interval: i32, vs: f32, scale: f32) -> f32 {
+    (slide_time_raw(interval, vs) * scale).max(SLIDE_FLOOR_S)
+}
+
+/// Return time after the second key's release at MIDI release velocity `rv`; `from_above`
+/// when the released note was above the held key.
+pub fn return_time(rv: f32, from_above: bool) -> f32 {
+    let ys = if from_above {
+        &RETURN_FROM_ABOVE_S
+    } else {
+        &RETURN_FROM_BELOW_S
+    };
+    let mut t = [(0.0f32, 0.0f32); RETURN_RV.len()];
+    for (o, (&x, &y)) in t.iter_mut().zip(RETURN_RV.iter().zip(ys.iter())) {
+        *o = (x, y);
+    }
+    interp_table(&t, rv)
+}
+
+/// What a note-on over a held key becomes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Legato {
+    /// Slide the sounding finger; the time is as SWAM's were measured (pass it through
+    /// [`travel_for`] for the gesture).
+    Slide(f32),
+    /// The same motion, fast: a pitch step with no attack.
+    Jump(f32),
+    /// A new pluck on the note's home string, as with nothing held.
+    Pluck,
+    /// A soft new note on another string: a pluck at its own velocity, never a ghost note.
+    NewNote,
+}
+
+/// SWAM's pair rule. `held_string` is the string the held note is on, `iv` the interval in
+/// semitones, `vs` the second key's MIDI velocity, `age_s` how long the held key has been
+/// down, `force` = force-legato pedal.
+pub fn choose(
+    p: &InterpParams,
+    held_string: u8,
+    note: i32,
+    iv: i32,
+    vs: f32,
+    age_s: f32,
+    force: bool,
+) -> Legato {
+    if age_s < p.near_simult_s {
+        return Legato::Pluck;
+    }
+    let soft = force || vs <= p.legato_max_vel;
+    if in_window(held_string, note).is_none() {
+        return if soft { Legato::NewNote } else { Legato::Pluck };
+    }
+    if !soft {
+        return Legato::Pluck;
+    }
+    if iv.abs() >= WIDE_SEMIS && !force && vs > p.wide_slide_max_vel {
+        return Legato::Jump(JUMP_S);
+    }
+    Legato::Slide(slide_time(iv, vs, p.slide_scale))
 }
 
 const QUEUE_CAP: usize = 16;
@@ -367,12 +581,24 @@ impl GestureQueue {
 #[derive(Clone, Copy, Debug, Default)]
 struct Held {
     key: u8,
-    /// String the note sounds on.
+    /// String the note is on.
     string: u8,
-    /// Velocity of the pluck that sounds while this key is the top key.
-    ref_vel: f32,
-    /// Generation of that pluck.
+    /// Sample at which the key went down.
+    on_at: u64,
+    /// Generation of the pluck that sounds while this key is the top key.
     gen_: u32,
+    /// The key's note is part of the line: it sounds, or it comes back when the keys above
+    /// it are released. False once a note released above it rang on instead.
+    sounding: bool,
+}
+
+/// The last key released with no other key held, for the legato grace.
+#[derive(Clone, Copy, Debug)]
+struct Recent {
+    held: Held,
+    off_at: u64,
+    /// Its note-off sent a `Damp` (not caught by the pedal).
+    damped: bool,
 }
 
 /// The interpreter's copy of one finger slot (it sends every finger gesture, so it knows).
@@ -392,6 +618,7 @@ pub struct Interpreter {
     sample_rate: f64,
     held: [Held; MAX_HELD],
     n_held: usize,
+    recent: Option<Recent>,
     queue: GestureQueue,
     cc11: f32,
     pedal_down: bool,
@@ -403,8 +630,10 @@ pub struct Interpreter {
     slots: [[Slot; FINGERS]; STRINGS],
     /// A `Damp` with amount > 0 is in force on the string.
     damped: [bool; STRINGS],
-    /// The string was plucked or tapped and not damped or muted since.
+    /// The string was plucked and not damped or muted since.
     live: [bool; STRINGS],
+    /// The key whose note the string sounds (its last pluck or slide target).
+    ringing: [Option<u8>; STRINGS],
     /// The sounding string (of the monophonic line).
     cur: u8,
     /// Last pluck generation handed out (0 = none; it is never [`NO_OWNER`] once used).
@@ -424,6 +653,7 @@ impl Interpreter {
             sample_rate: 48_000.0,
             held: [Held::default(); MAX_HELD],
             n_held: 0,
+            recent: None,
             queue: GestureQueue::new(),
             cc11: 1.0,
             pedal_down: false,
@@ -432,6 +662,7 @@ impl Interpreter {
             slots: [[Slot::default(); FINGERS]; STRINGS],
             damped: [false; STRINGS],
             live: [false; STRINGS],
+            ringing: [None; STRINGS],
             cur: 0,
             generation: NO_OWNER,
         }
@@ -444,6 +675,7 @@ impl Interpreter {
 
     pub fn reset(&mut self) {
         self.n_held = 0;
+        self.recent = None;
         self.queue.clear();
         self.cc11 = 1.0;
         self.pedal_down = false;
@@ -452,6 +684,7 @@ impl Interpreter {
         self.slots = [[Slot::default(); FINGERS]; STRINGS];
         self.damped = [false; STRINGS];
         self.live = [false; STRINGS];
+        self.ringing = [None; STRINGS];
         self.cur = 0;
     }
 
@@ -504,9 +737,15 @@ impl Interpreter {
         }
     }
 
-    /// Sounding MIDI note for a key; notes below the open E string clamp to it.
+    /// Sounding MIDI note for a key.
     fn note(&self, key: u8) -> i32 {
-        (key as i32 + self.params.transpose).max(OPEN_NOTE[0] as i32)
+        key as i32 + self.params.transpose
+    }
+
+    /// The key's note is on the instrument (not below the open E string). SWAM is silent for
+    /// lower keys and they do not count as held, so the interpreter ignores them.
+    fn playable(&self, key: u8) -> bool {
+        self.note(key) >= OPEN_NOTE[0] as i32
     }
 
     fn top(&self) -> Option<Held> {
@@ -544,20 +783,6 @@ impl Interpreter {
         }
     }
 
-    fn glide_for(&self, vel: f32) -> f32 {
-        let p = &self.params;
-        if vel >= p.hammer_vel {
-            0.0
-        } else {
-            let t = if p.hammer_vel > 0.0 {
-                vel / p.hammer_vel
-            } else {
-                0.0
-            };
-            p.slide_max_s + (p.slide_min_s - p.slide_max_s) * t
-        }
-    }
-
     fn lift_for(&self, release_vel: f32) -> f32 {
         let p = &self.params;
         p.lift_s * 4f32.powf(p.release_vel_depth * (1.0 - 2.0 * release_vel))
@@ -565,6 +790,10 @@ impl Interpreter {
 
     fn delay_samples(&self, s: f32) -> u64 {
         (s as f64 * self.sample_rate).round().max(0.0) as u64
+    }
+
+    fn seconds_since(&self, now: u64, then: u64) -> f32 {
+        (now.saturating_sub(then) as f64 / self.sample_rate) as f32
     }
 
     fn next_generation(&mut self) -> u32 {
@@ -585,21 +814,7 @@ impl Interpreter {
         best
     }
 
-    /// Sounding stop on string `s` (0 = open).
-    fn sounding_semis(&self, s: u8) -> f32 {
-        self.sounding_slot(s)
-            .map_or(0.0, |f| self.slots[s as usize][f].semis)
-    }
-
-    fn send_finger(
-        &mut self,
-        now: u64,
-        s: u8,
-        f: usize,
-        target: FingerTarget,
-        travel_s: f32,
-        impulse: [f32; 2],
-    ) {
+    fn send_finger(&mut self, now: u64, s: u8, f: usize, target: FingerTarget, travel_s: f32) {
         self.queue.push(
             now,
             NO_OWNER,
@@ -609,7 +824,7 @@ impl Interpreter {
                 target,
                 travel_s,
                 pressure_s: FINGER_LIFT_S,
-                impulse,
+                impulse: NO_IMPULSE,
             },
         );
     }
@@ -625,7 +840,6 @@ impl Interpreter {
         semis: f32,
         pressure: f32,
         travel_s: f32,
-        impulse: [f32; 2],
         owner: u8,
     ) {
         self.slots[s as usize][f] = Slot {
@@ -640,27 +854,26 @@ impl Interpreter {
             f,
             FingerTarget::Contact { semis, pressure },
             travel_s,
-            impulse,
         );
     }
 
-    fn release(&mut self, now: u64, s: u8, f: usize, impulse: [f32; 2]) {
+    fn release(&mut self, now: u64, s: u8, f: usize) {
         self.slots[s as usize][f] = Slot::default();
-        self.send_finger(now, s, f, FingerTarget::Released, 0.0, impulse);
+        self.send_finger(now, s, f, FingerTarget::Released, 0.0);
     }
 
-    /// Release every contact on `s` except `keep`, the sounding one last (with `impulse`).
-    fn release_others(&mut self, now: u64, s: u8, keep: Option<usize>, impulse: [f32; 2]) {
+    /// Release every contact on `s` except `keep`, the sounding one last.
+    fn release_others(&mut self, now: u64, s: u8, keep: Option<usize>) {
         let sounding = self.sounding_slot(s);
         for f in 0..FINGERS {
             if Some(f) != keep && Some(f) != sounding && self.slots[s as usize][f].contact {
-                self.release(now, s, f, NO_IMPULSE);
+                self.release(now, s, f);
             }
         }
         if let Some(f) = sounding
             && Some(f) != keep
         {
-            self.release(now, s, f, impulse);
+            self.release(now, s, f);
         }
     }
 
@@ -672,7 +885,7 @@ impl Interpreter {
         }
         let sounding = self.sounding_slot(s);
         let f = (0..FINGERS).find(|&f| Some(f) != sounding).unwrap_or(0);
-        self.release(now, s, f, NO_IMPULSE);
+        self.release(now, s, f);
         f
     }
 
@@ -715,11 +928,13 @@ impl Interpreter {
 
     /// The left hand moves to string `s` for a new note: the previous string stops sounding
     /// (monophonic, also with the pedal down) and any damping on `s` ends.
-    fn move_to_string(&mut self, now: u64, s: u8) {
+    /// With `layer` the previous string keeps ringing (a double stop over a held key; it is
+    /// damped when its key is released).
+    fn move_to_string(&mut self, now: u64, s: u8, layer: bool) {
         let prev = self.cur;
-        if prev != s && self.live[prev as usize] {
-            let t = self.lift_for(0.5);
-            self.damp(now, prev, 1.0, t);
+        if prev != s && self.live[prev as usize] && !layer {
+            let (a, t) = (self.params.string_change_damp, self.params.string_change_s);
+            self.damp(now, prev, a, t);
         }
         if self.damped[s as usize] {
             self.damp(now, s, 0.0, 0.0);
@@ -728,138 +943,168 @@ impl Interpreter {
         self.live[s as usize] = true;
     }
 
-    /// Stop a fresh note on `s` for a pluck: a new finger lands (no impulse) and every other
-    /// finger on the string leaves. Open string = no finger, unless it is a ghost note.
+    /// Stop a fresh note on `s` for a pluck: a new finger lands and every other finger on
+    /// the string leaves. Open string = no finger, unless it is a ghost note.
     fn stop_for_pluck(&mut self, now: u64, s: u8, semis: f32, pressure: f32, key: u8) {
         if semis == 0.0 && pressure >= 1.0 {
-            self.release_others(now, s, None, NO_IMPULSE);
+            self.release_others(now, s, None);
         } else {
             let f = self.free_slot(now, s);
-            self.contact(now, s, f, semis, pressure, 0.0, NO_IMPULSE, key);
-            self.release_others(now, s, Some(f), NO_IMPULSE);
+            self.contact(now, s, f, semis, pressure, 0.0, key);
+            self.release_others(now, s, Some(f));
         }
     }
 
-    /// Move the sounding pitch of string `s` to `semis` without a pluck. `glide_s` > 0 slides
-    /// the sounding finger; 0 is a hammer-on going up and a pull-off going down. The finger
-    /// that sounds afterwards is owned by `key`; the finger that stops sounding leaves.
-    fn legato_to(&mut self, now: u64, s: u8, semis: f32, glide_s: f32, key: u8) {
+    /// Slide the sounding finger of string `s` to `semis` over `travel_s` (no pluck); from
+    /// the open string a finger lands at the nut first. The finger is owned by `key`
+    /// afterwards; fingers the slide would cross leave.
+    fn legato_to(&mut self, now: u64, s: u8, semis: f32, travel_s: f32, key: u8) {
         let si = s as usize;
-        let cur = self.sounding_semis(s);
-        if glide_s > 0.0 {
-            let f = match self.sounding_slot(s) {
-                Some(f) => f,
-                None => {
-                    // Sliding from the open string: the finger lands at the nut first.
-                    let f = self.free_slot(now, s);
-                    self.contact(now, s, f, 0.0, 1.0, 0.0, NO_IMPULSE, key);
-                    f
-                }
-            };
-            // Fingers cannot cross: lift any other finger the slide would reach.
-            for g in 0..FINGERS {
-                if g != f && self.slots[si][g].contact && self.slots[si][g].semis >= semis {
-                    self.release(now, s, g, NO_IMPULSE);
-                }
+        self.ringing[si] = Some(key);
+        let f = match self.sounding_slot(s) {
+            Some(f) => f,
+            None if semis == 0.0 => return,
+            None => {
+                let f = self.free_slot(now, s);
+                self.contact(now, s, f, 0.0, 1.0, 0.0, key);
+                f
             }
-            self.contact(now, s, f, semis, 1.0, glide_s, NO_IMPULSE, key);
-        } else if semis > cur {
-            // Hammer-on: a new finger lands above; the old one stays down behind it.
-            let f = self.free_slot(now, s);
-            self.contact(now, s, f, semis, 1.0, 0.0, HAMMER_IMPULSE, key);
-        } else if semis < cur {
-            // Pull-off onto a lower finger: put it down (silent, behind the sounding one)
-            // unless one is already there, then pull the sounding finger off.
-            let sounding = self.sounding_slot(s);
-            let lower = (0..FINGERS).find(|&g| {
-                Some(g) != sounding && self.slots[si][g].contact && self.slots[si][g].semis == semis
-            });
-            match lower {
-                Some(g) => {
-                    // Already down: it is now the note (pressed fully).
-                    self.slots[si][g].owner = Some(key);
-                    if self.slots[si][g].pressure != 1.0 {
-                        self.contact(now, s, g, semis, 1.0, 0.0, NO_IMPULSE, key);
-                    }
-                    self.release_others(now, s, Some(g), PULL_OFF_IMPULSE);
-                }
-                None if semis == 0.0 => self.release_others(now, s, None, PULL_OFF_IMPULSE),
-                None => {
-                    let g = self.free_slot(now, s);
-                    self.contact(now, s, g, semis, 1.0, 0.0, NO_IMPULSE, key);
-                    self.release_others(now, s, Some(g), PULL_OFF_IMPULSE);
-                }
-            }
-        } else if let Some(f) = self.sounding_slot(s) {
-            // Same pitch: the finger now belongs to the new key.
+        };
+        if self.slots[si][f].semis == semis && self.slots[si][f].pressure == 1.0 {
             self.slots[si][f].owner = Some(key);
+            return;
         }
+        for g in 0..FINGERS {
+            if g != f && self.slots[si][g].contact && self.slots[si][g].semis >= semis {
+                self.release(now, s, g);
+            }
+        }
+        self.contact(now, s, f, semis, 1.0, travel_s, key);
     }
 
     // ---- Events ----------------------------------------------------------------------
 
     fn note_on(&mut self, now: u64, key: u8, vel: f32) {
+        if !self.playable(key) {
+            return;
+        }
         self.remove_held(key);
         self.disown(key);
+        let recent = self.recent.take();
         self.sustained = false;
         self.damping = false;
         let note = self.note(key);
-        let force_legato = self.params.pedal_mode == PedalMode::ForceLegato && self.pedal_down;
-        let legato_from = self.top().filter(|h| {
-            let interval = (self.note(h.key) - note).abs() as f32;
-            interval <= self.params.legato_max_semis
-                && (force_legato || vel < h.ref_vel - self.params.legato_vel_margin)
+        let vs = (vel * MIDI_VEL_MAX).round().max(1.0);
+        let force = self.params.pedal_mode == PedalMode::ForceLegato && self.pedal_down;
+        let grace = self.delay_samples(self.params.legato_grace_s);
+        // The key this one is played over: the top held key, or one released inside the grace.
+        let over = match self.top() {
+            Some(h) => h.sounding.then_some((h, None)),
+            None => recent
+                .filter(|r| r.held.sounding && now.saturating_sub(r.off_at) <= grace)
+                .map(|r| (r.held, Some(r))),
+        };
+        let decision = over.and_then(|(h, r)| {
+            let iv = note - self.note(h.key);
+            // A repeated pitch is a new pluck.
+            (iv != 0).then(|| {
+                let age = self.seconds_since(now, h.on_at);
+                (
+                    h,
+                    r,
+                    choose(&self.params, h.string, note, iv, vs, age, force),
+                )
+            })
         });
-        let reach = legato_from.and_then(|h| legato_reach(h.string, note).map(|st| (h, st)));
-        if let Some((h, semis)) = reach {
-            // The finger moves: a pluck still pending for the note it leaves plays first.
-            self.queue.promote(h.gen_, now);
-            let glide = self.glide_for(vel);
-            self.legato_to(now, h.string, semis, glide, key);
-            self.push_held(Held {
-                key,
-                string: h.string,
-                ref_vel: h.ref_vel,
-                gen_: h.gen_,
-            });
-        } else {
-            let (s, semis) = pluck_string(note);
-            self.move_to_string(now, s);
-            let pressure = self.pluck_pressure(vel);
-            self.stop_for_pluck(now, s, semis, pressure, key);
-            self.queue.cancel_plucks();
-            let gen_ = self.next_generation();
-            let due = now + self.delay_samples(self.params.pluck_delay_s);
-            let g = Gesture::Pluck {
-                string: s,
-                force: self.pluck_force(vel),
-                pos: self.params.pluck_pos,
-                angle: self.params.pluck_angle,
-                load_s: self.params.pluck_load_s,
-            };
-            self.queue.push(due, gen_, g);
-            self.push_held(Held {
-                key,
-                string: s,
-                ref_vel: vel,
-                gen_,
-            });
+        match decision {
+            Some((h, r, Legato::Slide(t) | Legato::Jump(t))) => {
+                let s = h.string;
+                // `choose` only slides inside the window.
+                let semis = in_window(s, note).unwrap_or_default();
+                // The finger moves: a pluck still pending for the note it leaves plays first.
+                self.queue.promote(h.gen_, now);
+                if r.is_some_and(|r| r.damped) {
+                    // Caught inside the grace: the finger presses again as it slides.
+                    self.damp(now, s, 0.0, CATCH_S);
+                    self.live[s as usize] = true;
+                }
+                self.legato_to(now, s, semis, travel_for(t), key);
+                self.push_held(Held {
+                    key,
+                    string: s,
+                    on_at: now,
+                    gen_: h.gen_,
+                    sounding: true,
+                });
+            }
+            Some((h, r, d)) => {
+                // A held key (not one inside the grace) on a string the new note leaves, at a
+                // double-stop interval: that string rings on.
+                let layer = self.params.layer_double_stops
+                    && r.is_none()
+                    && h.string == self.cur
+                    && pluck_string(note).0 != h.string
+                    && layers(note - self.note(h.key));
+                self.pluck_note(now, key, vel, note, d != Legato::NewNote, layer)
+            }
+            None => self.pluck_note(now, key, vel, note, true, false),
         }
+    }
+
+    /// A plucked note on its home string. `ghost_ok`: a soft one may be a ghost note.
+    /// `layer`: the string it leaves keeps ringing.
+    fn pluck_note(&mut self, now: u64, key: u8, vel: f32, note: i32, ghost_ok: bool, layer: bool) {
+        let (s, semis) = pluck_string(note);
+        self.move_to_string(now, s, layer);
+        let pressure = if ghost_ok {
+            self.pluck_pressure(vel)
+        } else {
+            1.0
+        };
+        self.stop_for_pluck(now, s, semis, pressure, key);
+        self.ringing[s as usize] = Some(key);
+        self.queue.cancel_plucks();
+        let gen_ = self.next_generation();
+        let due = now + self.delay_samples(self.params.pluck_delay_s);
+        let g = Gesture::Pluck {
+            string: s,
+            force: self.pluck_force(vel),
+            pos: self.params.pluck_pos,
+            angle: self.params.pluck_angle,
+            load_s: self.params.pluck_load_s,
+        };
+        self.queue.push(due, gen_, g);
+        self.push_held(Held {
+            key,
+            string: s,
+            on_at: now,
+            gen_,
+            sounding: true,
+        });
     }
 
     fn note_off(&mut self, now: u64, key: u8, release_vel: f32) {
         let Some(top) = self.top() else { return };
         let was_top = top.key == key;
-        if self.remove_held(key).is_none() {
+        let Some(idx) = self.held[..self.n_held].iter().position(|h| h.key == key) else {
             return;
-        }
+        };
+        let gone = self.held[idx];
+        self.remove_held(key);
         if !was_top {
+            // A double stop's lower key: its string, still ringing with its note beside the
+            // sounding one, gets the note-off damping.
+            let hs = gone.string;
+            if hs != self.cur && self.live[hs as usize] && self.ringing[hs as usize] == Some(key) {
+                let t = self.lift_for(release_vel);
+                self.damp(now, hs, 1.0, t);
+            }
             // A key under the sounding one: lift its finger if it is still down behind the
             // sounding finger (on its own string; this never changes what sounds).
             if let Some((s, f)) = self.owned_slot(key)
                 && self.sounding_slot(s) != Some(f)
             {
-                self.release(now, s, f, NO_IMPULSE);
+                self.release(now, s, f);
             }
             self.disown(key);
             return;
@@ -867,36 +1112,57 @@ impl Interpreter {
         // The sounding note's key is up: its pluck, if still pending, plays now and not later.
         self.queue.promote(top.gen_, now);
         if let Some(back) = self.top() {
-            // Back to the key still held; it inherits the sounding pluck.
+            let s = self.cur;
             let note = self.note(back.key);
-            let s = match legato_reach(top.string, note) {
+            if back.sounding
+                && back.string != s
+                && self.live[back.string as usize]
+                && self.ringing[back.string as usize] == Some(back.key)
+            {
+                // A double stop: the key below still rings on its own string. The released
+                // note gets the note-off damping and the line is back on that string.
+                let t = self.lift_for(release_vel);
+                self.damp(now, s, 1.0, t);
+                self.cur = back.string;
+                self.disown(key);
+                return;
+            }
+            match in_window(s, note).filter(|_| top.sounding && back.sounding) {
                 Some(semis) => {
-                    self.legato_to(now, top.string, semis, 0.0, back.key);
-                    top.string
+                    // The finger slides back to the key still held, over the return time.
+                    let from_above = self.note(top.key) > note;
+                    let t = return_time(release_vel * MIDI_VEL_MAX, from_above);
+                    self.legato_to(now, s, semis, travel_for(t), back.key);
+                    let h = &mut self.held[self.n_held - 1];
+                    h.gen_ = top.gen_;
+                    h.string = s;
                 }
                 None => {
-                    // Not reachable on the sounding string: tap it on its own string with the
-                    // left hand (a hammer-on from nowhere); the released note's string stops.
-                    let (s, semis) = pluck_string(note);
-                    self.move_to_string(now, s);
-                    self.release_others(now, s, None, NO_IMPULSE);
-                    let f = self.free_slot(now, s);
-                    self.contact(now, s, f, semis, 1.0, 0.0, HAMMER_IMPULSE, back.key);
-                    s
+                    // Not on the sounding string: the released note rings on while keys are
+                    // held, and none of them comes back.
+                    for h in self.held[..self.n_held].iter_mut() {
+                        h.sounding = false;
+                    }
                 }
-            };
-            let h = &mut self.held[self.n_held - 1];
-            h.ref_vel = top.ref_vel;
-            h.gen_ = top.gen_;
-            h.string = s;
+            }
             self.disown(key);
-        } else if self.params.pedal_mode == PedalMode::LetRing && self.pedal_down {
+            return;
+        }
+        if self.params.pedal_mode == PedalMode::LetRing && self.pedal_down {
             self.sustained = true;
         } else {
             let t = self.lift_for(release_vel);
-            self.damp(now, top.string, 1.0, t);
+            self.damp(now, self.cur, 1.0, t);
             self.damping = true;
         }
+        self.recent = top.sounding.then_some(Recent {
+            held: Held {
+                string: self.cur,
+                ..top
+            },
+            off_at: now,
+            damped: !self.sustained,
+        });
     }
 
     fn cc(&mut self, now: u64, cc: u8, value: f32) {
@@ -916,17 +1182,24 @@ impl Interpreter {
                     let s = self.cur;
                     self.damp(now, s, 0.0, CATCH_S);
                     self.live[s as usize] = true;
+                    if let Some(r) = self.recent.as_mut() {
+                        r.damped = false;
+                    }
                 } else if !down && self.sustained {
                     self.sustained = false;
                     if self.n_held == 0 {
                         let t = self.lift_for(0.5);
                         self.damp(now, self.cur, 1.0, t);
                         self.damping = true;
+                        if let Some(r) = self.recent.as_mut() {
+                            r.damped = true;
+                        }
                     }
                 }
             }
             120 => {
                 self.n_held = 0;
+                self.recent = None;
                 self.sustained = false;
                 self.damping = false;
                 self.queue.clear();
@@ -944,6 +1217,7 @@ impl Interpreter {
             }
             123 if self.n_held > 0 || self.sustained => {
                 self.n_held = 0;
+                self.recent = None;
                 self.sustained = false;
                 self.queue.cancel_plucks();
                 let t = self.lift_for(0.5);
@@ -970,11 +1244,15 @@ fn sanitise_unit(v: f32) -> f32 {
 mod tests {
     use super::*;
 
-    const SR: f64 = 48_000.0;
+    const RATE: f64 = 48_000.0;
+
+    fn ms(t: u64) -> u64 {
+        t * 48
+    }
 
     fn interp() -> Interpreter {
         let mut i = Interpreter::default();
-        i.prepare(SR);
+        i.prepare(RATE);
         i
     }
 
@@ -1002,9 +1280,14 @@ mod tests {
         }
     }
 
+    /// Normalised velocity for a MIDI velocity.
+    fn v(midi: u8) -> f32 {
+        midi as f32 / MIDI_VEL_MAX
+    }
+
     fn interp_with(p: InterpParams) -> Interpreter {
         let mut i = Interpreter::new(p);
-        i.prepare(SR);
+        i.prepare(RATE);
         i
     }
 
@@ -1031,8 +1314,12 @@ mod tests {
         out
     }
 
+    fn at(g: &[(u64, Gesture)], t: u64) -> Vec<Gesture> {
+        g.iter().filter(|x| x.0 == t).map(|x| x.1).collect()
+    }
+
     fn delay() -> u64 {
-        (InterpParams::default().pluck_delay_s as f64 * SR).round() as u64
+        (InterpParams::default().pluck_delay_s as f64 * RATE).round() as u64
     }
 
     fn plucks(g: &[(u64, Gesture)]) -> Vec<u64> {
@@ -1047,7 +1334,7 @@ mod tests {
     }
 
     /// What a string core would know from the gestures: finger slots per string, which string
-    /// was last plucked or tapped, and its sounding note.
+    /// was last plucked, and its sounding note.
     #[derive(Clone, Copy, Debug, Default)]
     struct Model {
         fingers: [[Option<(f32, f32)>; FINGERS]; STRINGS],
@@ -1061,18 +1348,12 @@ mod tests {
                     string,
                     finger,
                     target,
-                    impulse,
                     ..
                 } => {
-                    let slot = &mut self.fingers[string as usize][finger as usize];
-                    let landed = slot.is_none();
-                    *slot = match target {
+                    self.fingers[string as usize][finger as usize] = match target {
                         FingerTarget::Released => None,
                         FingerTarget::Contact { semis, pressure } => Some((semis, pressure)),
                     };
-                    if landed && impulse != [0.0; 2] && slot.is_some() {
-                        self.string = string; // a left-hand tap
-                    }
                 }
                 Gesture::Pluck { string, .. } => self.string = string,
                 _ => {}
@@ -1087,7 +1368,7 @@ mod tests {
                 .fold(0.0, f32::max)
         }
 
-        /// Sounding MIDI note of the last plucked or tapped string.
+        /// Sounding MIDI note of the last plucked string.
         fn note(&self) -> f32 {
             OPEN_NOTE[self.string as usize] as f32 + self.semis(self.string)
         }
@@ -1109,6 +1390,33 @@ mod tests {
         let mut m = Model::default();
         g.iter().for_each(|(_, g)| m.apply(g));
         m
+    }
+
+    /// The one legato move at `t`: (string, semis, travel_s), or panic.
+    fn slide_at(g: &[(u64, Gesture)], t: u64) -> (u8, f32, f32) {
+        let a = at(g, t);
+        let moves: Vec<_> = a
+            .iter()
+            .filter_map(|g| match *g {
+                Gesture::Finger {
+                    string,
+                    target: FingerTarget::Contact { semis, .. },
+                    travel_s,
+                    impulse,
+                    ..
+                } if travel_s > 0.0 => {
+                    assert_eq!(impulse, [0.0; 2]);
+                    Some((string, semis, travel_s))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(moves.len(), 1, "{a:?}");
+        assert!(
+            !a.iter().any(|g| matches!(g, Gesture::Pluck { .. })),
+            "{a:?}"
+        );
+        moves[0]
     }
 
     #[test]
@@ -1135,25 +1443,28 @@ mod tests {
         assert_eq!(p.transpose, 12);
     }
 
+    /// SWAM's home strings, in written pitch: 40..49 E, 50..54 A, 55..59 D, 60 and up G.
     #[test]
     fn string_choice_table() {
-        // (sounding note, string, stop): the highest string whose open note is at or below.
-        let table: [(i32, u8, f32); 12] = [
-            (20, 0, 0.0), // below E1: the open E string
-            (28, 0, 0.0),
-            (32, 0, 4.0),
-            (33, 1, 0.0),
-            (37, 1, 4.0),
-            (38, 2, 0.0),
-            (42, 2, 4.0),
-            (43, 3, 0.0),
-            (48, 3, 5.0),
-            (55, 3, 12.0),
-            (67, 3, 24.0),
-            (70, 3, 27.0),
+        // (written key, string, stop)
+        let table: [(u8, u8, f32); 14] = [
+            (32, 0, 0.0), // below E1: the open E string
+            (40, 0, 0.0),
+            (45, 0, 5.0),
+            (49, 0, 9.0),
+            (50, 1, 5.0),
+            (54, 1, 9.0),
+            (55, 2, 5.0),
+            (59, 2, 9.0),
+            (60, 3, 5.0),
+            (64, 3, 9.0),
+            (67, 3, 12.0),
+            (72, 3, 17.0),
+            (79, 3, 24.0),
+            (90, 3, 35.0),
         ];
-        for (note, s, semis) in table {
-            assert_eq!(pluck_string(note), (s, semis), "note {note}");
+        for (key, s, semis) in table {
+            assert_eq!(pluck_string(key as i32 - 12), (s, semis), "key {key}");
         }
         // And the interpreter plays every plucked note there, written 40..79.
         for key in 40u8..=79 {
@@ -1166,6 +1477,250 @@ mod tests {
         }
     }
 
+    /// Every class of SWAM's pair rule and every boundary of it, through [`choose`].
+    #[test]
+    fn decision_rule_table() {
+        use Legato::*;
+        let p = InterpParams::default();
+        // (held written, second written, vs, held age s, force legato, expected class)
+        // Classes: 'S' slide, 'J' jump, 'P' pluck, 'N' new note on another string.
+        let table: &[(i32, i32, f32, f32, bool, char)] = &[
+            // Velocity line, 51 / 52, on every string.
+            (52, 54, 1.0, 1.0, false, 'S'),
+            (52, 54, 51.0, 1.0, false, 'S'),
+            (52, 54, 52.0, 1.0, false, 'P'),
+            (52, 50, 51.0, 1.0, false, 'S'),
+            (52, 50, 52.0, 1.0, false, 'P'),
+            (45, 47, 51.0, 1.0, false, 'S'),
+            (45, 47, 52.0, 1.0, false, 'P'),
+            (57, 59, 51.0, 1.0, false, 'S'),
+            (57, 59, 52.0, 1.0, false, 'P'),
+            (62, 64, 51.0, 1.0, false, 'S'),
+            (62, 64, 52.0, 1.0, false, 'P'),
+            // Narrow intervals never jump.
+            (52, 56, 45.0, 1.0, false, 'S'),
+            (52, 48 + 1, 45.0, 1.0, false, 'S'),
+            // Wide in-window intervals: slide up to vs 24, jump 25..51, pluck from 52.
+            (45, 50, 24.0, 1.0, false, 'S'),
+            (45, 50, 25.0, 1.0, false, 'J'),
+            (45, 50, 51.0, 1.0, false, 'J'),
+            (45, 50, 52.0, 1.0, false, 'P'),
+            (45, 40, 25.0, 1.0, false, 'J'),
+            (62, 74, 10.0, 1.0, false, 'S'),
+            (62, 74, 30.0, 1.0, false, 'J'),
+            // Window edges. E 40..51.
+            (45, 40, 10.0, 1.0, false, 'S'),
+            (45, 39, 10.0, 1.0, false, 'N'),
+            (45, 51, 10.0, 1.0, false, 'S'),
+            (45, 52, 10.0, 1.0, false, 'N'),
+            // A 49..56.
+            (52, 49, 10.0, 1.0, false, 'S'),
+            (52, 48, 10.0, 1.0, false, 'N'),
+            (52, 56, 10.0, 1.0, false, 'S'),
+            (52, 57, 10.0, 1.0, false, 'N'),
+            // D 54..61.
+            (57, 54, 10.0, 1.0, false, 'S'),
+            (57, 53, 10.0, 1.0, false, 'N'),
+            (57, 61, 10.0, 1.0, false, 'S'),
+            (57, 62, 10.0, 1.0, false, 'N'),
+            // G 59..78.
+            (62, 59, 10.0, 1.0, false, 'S'),
+            (62, 58, 10.0, 1.0, false, 'N'),
+            (62, 78, 10.0, 1.0, false, 'S'),
+            (62, 79, 10.0, 1.0, false, 'N'),
+            // Out of the window and firm: an ordinary pluck.
+            (52, 59, 51.0, 1.0, false, 'N'),
+            (52, 59, 52.0, 1.0, false, 'P'),
+            // A held note younger than 40 ms: a new pluck.
+            (52, 54, 10.0, 0.039, false, 'P'),
+            (52, 54, 10.0, 0.040, false, 'S'),
+            (52, 59, 10.0, 0.039, false, 'P'),
+            // Old held notes still slide (no age limit).
+            (52, 54, 10.0, 4.0, false, 'S'),
+            // Force legato: velocity ignored, the window is not.
+            (52, 54, 127.0, 1.0, true, 'S'),
+            (45, 50, 100.0, 1.0, true, 'S'),
+            (52, 59, 127.0, 1.0, true, 'N'),
+        ];
+        for &(h, s, vs, age, force, want) in table {
+            let (hs, _) = pluck_string(h - 12);
+            let got = choose(&p, hs, s - 12, s - h, vs, age, force);
+            let class = match got {
+                Slide(t) => {
+                    assert!((t - slide_time(s - h, vs, p.slide_scale)).abs() < 1e-6);
+                    'S'
+                }
+                Jump(t) => {
+                    assert_eq!(t, JUMP_S);
+                    'J'
+                }
+                Pluck => 'P',
+                NewNote => 'N',
+            };
+            assert_eq!(
+                class, want,
+                "held {h} second {s} vs {vs} age {age} force {force}"
+            );
+        }
+        // The legato limit is a parameter: 0 = never legato.
+        let never = InterpParams {
+            legato_max_vel: 0.0,
+            ..p
+        };
+        assert_eq!(choose(&never, 1, 42, 2, 1.0, 1.0, false), Pluck);
+    }
+
+    /// Which string changes leave the held string ringing (SWAM's L against R).
+    #[test]
+    fn layer_interval_table() {
+        let ring: &[i32] = &[
+            5, 7, 10, 12, 14, 15, 19, 26, -5, -7, -10, -11, -12, -14, -26,
+        ];
+        let damp: &[i32] = &[1, 2, 3, 4, 6, 8, 9, 11, 13, -1, -2, -3, -4, -6, -8, -9, -13];
+        for &iv in ring {
+            assert!(layers(iv), "{iv} should ring");
+        }
+        for &iv in damp {
+            assert!(!layers(iv), "{iv} should damp");
+        }
+    }
+
+    fn damps_of(g: &[(u64, Gesture)], t: u64) -> Vec<(u8, f32)> {
+        at(g, t)
+            .iter()
+            .filter_map(|g| match *g {
+                Gesture::Damp { string, amount, .. } => Some((string, amount)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A double stop: the held string rings on under a note plucked on another string, and
+    /// each string is damped when its own key goes up, in either order.
+    #[test]
+    fn double_stop_keeps_the_held_string() {
+        // 52 (A string) held, 57 (+5, D string) soft and firm on top.
+        for second_vel in [0.05, 0.9] {
+            let mut i = interp();
+            let ev = [
+                (0, on(52, 0.8)),
+                (ms(500), on(57, second_vel)),
+                (ms(800), off(52, 0.5)),
+                (ms(1000), off(57, 0.5)),
+            ];
+            let g = run(&mut i, &ev, ms(1100));
+            assert!(damps_of(&g, ms(500)).iter().all(|d| d.0 != 1), "{g:?}");
+            assert_eq!(plucks(&g).len(), 2);
+            assert_eq!(damps_of(&g, ms(800)), vec![(1, 1.0)], "{g:?}");
+            assert_eq!(damps_of(&g, ms(1000)), vec![(2, 1.0)], "{g:?}");
+        }
+        // The reverse: the upper key goes up first, the line is back on the held string.
+        let mut i = interp();
+        let ev = [
+            (0, on(52, 0.8)),
+            (ms(500), on(45, 0.9)), // -7, E string
+            (ms(800), off(45, 0.5)),
+            (ms(1000), off(52, 0.5)),
+        ];
+        let g = run(&mut i, &ev, ms(1100));
+        assert!(damps_of(&g, ms(500)).iter().all(|d| d.0 != 1), "{g:?}");
+        assert_eq!(damps_of(&g, ms(800)), vec![(0, 1.0)], "{g:?}");
+        assert_eq!(damps_of(&g, ms(1000)), vec![(1, 1.0)], "{g:?}");
+        assert_eq!(i.sounding_string(), 1);
+        // Other intervals (here +6) damp the held string at once, as before.
+        let mut i = interp();
+        let g = run(&mut i, &[(0, on(52, 0.8)), (ms(500), on(58, 0.9))], ms(600));
+        assert_eq!(damps_of(&g, ms(500))[0].0, 1, "{g:?}");
+        // And so does every interval with the layering off.
+        let mut i = interp_with(InterpParams {
+            layer_double_stops: false,
+            ..InterpParams::default()
+        });
+        let g = run(&mut i, &[(0, on(52, 0.8)), (ms(500), on(57, 0.9))], ms(600));
+        assert_eq!(damps_of(&g, ms(500))[0].0, 1, "{g:?}");
+        // A key released inside the legato grace is already damped: no layering.
+        let mut i = interp();
+        let ev = [
+            (0, on(52, 0.8)),
+            (ms(500), off(52, 0.5)),
+            (ms(502), on(57, 0.9)),
+        ];
+        let g = run(&mut i, &ev, ms(600));
+        assert_eq!(damps_of(&g, ms(500)), vec![(1, 1.0)], "{g:?}");
+        assert!(
+            damps_of(&g, ms(502)).iter().all(|d| d.0 != 1 || d.1 == 0.0),
+            "{g:?}"
+        );
+    }
+
+    #[test]
+    fn slide_time_law() {
+        // Interval 2 up reproduces the measured row, flat outside it.
+        for (vs, t) in SLIDE_T2 {
+            assert!((slide_time_raw(2, vs) - t).abs() < 1e-5, "vs {vs}");
+        }
+        assert!((slide_time_raw(2, 0.5) - 0.534).abs() < 1e-6);
+        assert!((slide_time_raw(2, 100.0) - 0.047).abs() < 1e-6);
+        // Interpolated in log velocity: half-way between 10 and 20 in log is about 14.1.
+        let mid = slide_time_raw(2, 200f32.sqrt());
+        assert!((mid - (0.228 + 0.113) / 2.0).abs() < 1e-4, "{mid}");
+        // Interval factors, beyond 8 growing by 0.05 per semitone.
+        for (n, g) in SLIDE_INTERVAL_FACTOR.iter().enumerate() {
+            let iv = n as i32 + 1;
+            assert!(
+                (slide_time_raw(iv, 10.0) - 0.228 * g).abs() < 1e-5,
+                "iv {iv}"
+            );
+        }
+        assert!((slide_time_raw(12, 10.0) - 0.228 * (1.76 + 4.0 * 0.05)).abs() < 1e-5);
+        // Down is 0.93 of up.
+        for iv in 1..=12 {
+            let up = slide_time_raw(iv, 5.0);
+            assert!((slide_time_raw(-iv, 5.0) - up * SLIDE_DOWN_FACTOR).abs() < 1e-6);
+        }
+        // Softer = longer, wider = longer.
+        for vs in 1..60 {
+            assert!(slide_time_raw(3, vs as f32) >= slide_time_raw(3, vs as f32 + 1.0));
+        }
+        for iv in 1..20 {
+            assert!(slide_time_raw(iv + 1, 7.0) > slide_time_raw(iv, 7.0));
+        }
+        // The floor and the scale.
+        assert_eq!(slide_time(1, 45.0, 1.0), SLIDE_FLOOR_S);
+        assert!((slide_time(2, 5.0, 2.0) - 0.694).abs() < 1e-5);
+        assert_eq!(slide_time(2, 45.0, 0.25), SLIDE_FLOOR_S);
+        // Measured cells of the table in docs/swam-measurements.md, within 25 percent.
+        for (iv, vs, t) in [
+            (1, 1.0, 0.334),
+            (1, 20.0, 0.078),
+            (3, 5.0, 0.428),
+            (4, 10.0, 0.306),
+            (-1, 10.0, 0.119),
+            (-2, 5.0, 0.316),
+            (-3, 20.0, 0.134),
+        ] {
+            let got = slide_time(iv, vs, 1.0);
+            assert!(
+                (got / t - 1.0).abs() < 0.25,
+                "iv {iv} vs {vs}: {got} vs {t}"
+            );
+        }
+    }
+
+    #[test]
+    fn return_time_law() {
+        assert!((return_time(64.0, true) - 0.046).abs() < 1e-6);
+        assert!((return_time(64.0, false) - 0.013).abs() < 1e-6);
+        assert!((return_time(20.0, true) - 0.112).abs() < 1e-6);
+        assert!((return_time(20.0, false) - 0.116).abs() < 1e-6);
+        assert!((return_time(127.0, true) - 0.115).abs() < 1e-6);
+        assert!((return_time(127.0, false) - 0.012).abs() < 1e-6);
+        assert!((return_time(0.0, true) - 0.5).abs() < 1e-6);
+        // Linear in between.
+        let m = return_time(42.0, true);
+        assert!((m - (0.112 + 0.046) / 2.0).abs() < 1e-5, "{m}");
+    }
+
     #[test]
     fn note_on_nothing_held_stops_then_plucks() {
         let mut i = interp();
@@ -1176,10 +1731,10 @@ mod tests {
             (
                 10,
                 Gesture::Finger {
-                    string: 2,
+                    string: 1,
                     finger: 0,
                     target: FingerTarget::Contact {
-                        semis: 2.0,
+                        semis: 7.0,
                         pressure: 1.0
                     },
                     travel_s: 0.0,
@@ -1199,7 +1754,7 @@ mod tests {
                     ..
                 },
             ) => {
-                assert_eq!(string, 2);
+                assert_eq!(string, 1);
                 assert_eq!(t, 10 + delay());
                 let want = 0.8f32.powf(InterpParams::default().velocity_curve);
                 assert!((force - want).abs() < 1e-6);
@@ -1211,279 +1766,384 @@ mod tests {
     }
 
     #[test]
-    fn notes_below_e1_clamp_to_open_string() {
+    fn keys_below_e1_are_ignored() {
+        // SWAM is silent for keys below E1 and they do not count as held: no gesture, a held
+        // note under them is untouched, and a note after one is decided as with nothing held.
         let mut i = interp();
-        let g = run(&mut i, &[(0, on(32, 0.8))], 500);
-        assert_eq!(g.len(), 1, "open string: no finger, just the pluck: {g:?}");
-        assert!(matches!(g[0].1, Gesture::Pluck { string: 0, .. }));
+        let g = run(&mut i, &[(0, on(39, 0.8)), (500, off(39, 0.5))], 1000);
+        assert!(g.is_empty(), "{g:?}");
+        assert_eq!(i.held_count(), 0);
+        let mut i = interp();
+        let ev = [
+            (0, on(43, 0.8)),
+            (ms(500), on(36, 0.9)),
+            (ms(600), off(36, 0.5)),
+        ];
+        let g = run(&mut i, &ev, ms(700));
+        assert!(g.iter().all(|(t, _)| *t < ms(500)), "{g:?}");
+        let mut i = interp();
+        let ev = [(0, on(39, 0.3)), (ms(500), on(43, 0.02))];
+        let g = run(&mut i, &ev, ms(600));
+        assert_eq!(
+            plucks(&g).len(),
+            1,
+            "a plain pluck, no slide from the ignored key: {g:?}"
+        );
+        // The open E itself still plays.
+        let mut i = interp();
+        let g = run(&mut i, &[(0, on(40, 0.8))], 500);
+        assert!(
+            matches!(g[..], [(_, Gesture::Pluck { string: 0, .. })]),
+            "{g:?}"
+        );
     }
 
-    /// A plucked note on another string damps the one that was sounding (monophonic), and a
-    /// string that was damped is undamped before it plays again.
+    /// A plucked note on another string damps the one that was sounding (monophonic), with
+    /// the string-change damping, and a string that was damped is undamped before it plays.
     #[test]
     fn new_string_damps_the_previous_one() {
+        let p = InterpParams::default();
         let mut i = interp();
         let ev = [
-            (0, on(45, 0.8)),     // A1: string 1 open
-            (2000, off(45, 0.5)), // damps string 1
-            (4000, on(52, 0.8)),  // E2: string 2
-            (6000, on(47, 0.8)),  // B1: string 1 again (key 52 still held, too loud for legato)
+            (0, on(40, 0.8)),     // E1: string 0 open
+            (2000, off(40, 0.5)), // damps string 0
+            (4000, on(52, 0.8)),  // E2: string 1
+            (6000, on(48, 0.8)),  // C2: string 0 again (52 still held, too firm for legato)
         ];
         let g = run(&mut i, &ev, 8000);
-        let at = |t: u64| -> Vec<Gesture> { g.iter().filter(|x| x.0 == t).map(|x| x.1).collect() };
-        assert!(matches!(at(2000)[..], [Gesture::Damp { string: 1, amount, .. }] if amount == 1.0));
-        // String 1 is already damped: nothing more for it at 4000.
-        assert!(at(4000).iter().all(|g| g.string() == 2), "{:?}", at(4000));
-        let a = at(6000);
         assert!(
-            matches!(a[0], Gesture::Damp { string: 2, amount, .. } if amount == 1.0),
+            matches!(at(&g, 2000)[..], [Gesture::Damp { string: 0, amount, .. }] if amount == 1.0)
+        );
+        // String 0 is already damped: nothing more for it at 4000.
+        assert!(
+            at(&g, 4000).iter().all(|g| g.string() == 1),
+            "{:?}",
+            at(&g, 4000)
+        );
+        let a = at(&g, 6000);
+        assert!(
+            matches!(a[0], Gesture::Damp { string: 1, amount, time_s }
+                if amount == p.string_change_damp && time_s == p.string_change_s),
             "{a:?}"
         );
         assert!(
-            matches!(a[1], Gesture::Damp { string: 1, amount, .. } if amount == 0.0),
+            matches!(a[1], Gesture::Damp { string: 0, amount, .. } if amount == 0.0),
             "{a:?}"
         );
-        assert_eq!(model_of(&g).note(), 35.0);
-        assert_eq!(model_of(&g).string, 1);
+        assert_eq!(model_of(&g).note(), 36.0);
+        assert_eq!(model_of(&g).string, 0);
+        // The string-change damping is a parameter, above 1 allowed.
+        let mut i = interp_with(InterpParams {
+            string_change_damp: 3.0,
+            string_change_s: 0.01,
+            ..p
+        });
+        let g = run(&mut i, &[(0, on(52, 0.8)), (4000, on(60, 0.8))], 5000);
+        assert!(
+            matches!(at(&g, 4000)[0], Gesture::Damp { string: 1, amount, time_s } if amount == 3.0 && time_s == 0.01)
+        );
     }
 
+    /// A soft key over a held one slides the sounding finger, with no pluck, over the slide
+    /// time law; softer = longer.
     #[test]
-    fn soft_note_over_held_key_is_legato_without_pluck() {
-        // Hammer-on: velocity below margin but above hammer_vel. A second finger lands.
-        let mut i = interp();
-        let g = run(&mut i, &[(0, on(52, 0.8)), (2000, on(54, 0.5))], 4000);
-        let after: Vec<_> = g.iter().filter(|(t, _)| *t >= 2000).collect();
-        assert_eq!(after.len(), 1, "{after:?}");
-        assert!(matches!(
-            after[0].1,
-            Gesture::Finger {
-                string: 2,
-                finger: 1,
-                target: FingerTarget::Contact { semis, .. },
-                travel_s,
-                impulse,
-                ..
-            } if semis == 4.0 && travel_s == 0.0 && impulse == HAMMER_IMPULSE
-        ));
-
-        // Slide: very soft; the sounding finger travels, softer = longer.
-        let slide = |vel: f32| {
-            let mut i = interp();
-            let g = run(&mut i, &[(0, on(52, 0.8)), (2000, on(57, vel))], 4000);
-            let after: Vec<_> = g.iter().filter(|(t, _)| *t >= 2000).collect();
-            assert_eq!(after.len(), 1, "{after:?}");
-            match after[0].1 {
-                Gesture::Finger {
-                    string: 2,
-                    finger: 0,
-                    target: FingerTarget::Contact { semis, .. },
-                    travel_s,
-                    impulse,
-                    ..
-                } if semis == 7.0 && impulse == [0.0; 2] => travel_s,
-                other => panic!("{other:?}"),
-            }
-        };
+    fn soft_note_over_held_key_slides() {
         let p = InterpParams::default();
-        let g1 = slide(0.1);
-        assert!(g1 > p.slide_min_s && g1 < p.slide_max_s, "{g1}");
-        assert!(slide(0.02) > g1);
-    }
-
-    /// A legato note stays on the sounding string when it is reachable there, even where a
-    /// plucked note would go on another string.
-    #[test]
-    fn legato_stays_on_the_sounding_string_when_reachable() {
+        let slide = |key: u8, vs: u8| {
+            let mut i = interp();
+            let g = run(
+                &mut i,
+                &[(0, on(52, 0.8)), (ms(500), on(key, v(vs)))],
+                ms(600),
+            );
+            assert_eq!(plucks(&g).len(), 1, "{g:?}");
+            let (s, semis, travel) = slide_at(&g, ms(500));
+            assert_eq!(s, 1);
+            assert_eq!(semis, (key - 45) as f32);
+            let iv = key as i32 - 52;
+            let want = travel_for(slide_time(iv, vs as f32, p.slide_scale));
+            assert!((travel - want).abs() < 1e-6, "{travel} vs {want}");
+            travel
+        };
+        assert!(slide(54, 2) > slide(54, 10));
+        assert!(slide(54, 10) > slide(54, 40));
+        assert!(slide(56, 10) > slide(53, 10));
+        assert!(slide(50, 10) < slide(54, 10)); // down is faster
+        // A jump is the same motion, fast.
         let mut i = interp();
-        // B1 on the A string, then a soft E2 (a plucked E2 would go on the D string).
-        let g = run(&mut i, &[(0, on(47, 0.8)), (2000, on(52, 0.1))], 4000);
-        assert_eq!(plucks(&g).len(), 1);
-        let after: Vec<_> = g.iter().filter(|(t, _)| *t >= 2000).collect();
-        assert!(after.iter().all(|x| x.1.string() == 1), "{after:?}");
-        let m = model_of(&g);
-        assert_eq!((m.string, m.note()), (1, 40.0));
-        // Below the sounding string's open note: plucked on its own string instead.
-        let mut i = interp();
-        let g = run(&mut i, &[(0, on(45, 0.8)), (2000, on(43, 0.1))], 4000);
-        assert_eq!(plucks(&g).len(), 2, "{g:?}");
-        let m = model_of(&g);
-        assert_eq!((m.string, m.note()), (0, 31.0));
-        // Beyond the reach on the G string: plucked.
-        let mut i = interp();
-        let top = 43 + 12 + LEGATO_REACH_SEMIS as u8; // written key for the highest reach
         let g = run(
             &mut i,
-            &[(0, on(top - 2, 0.8)), (2000, on(top + 1, 0.1))],
-            4000,
+            &[(0, on(45, 0.8)), (ms(500), on(50, v(40)))],
+            ms(600),
         );
-        assert_eq!(plucks(&g).len(), 2, "{g:?}");
+        let (s, semis, travel) = slide_at(&g, ms(500));
+        assert_eq!((s, semis), (0, 10.0));
+        assert!((travel - travel_for(JUMP_S)).abs() < 1e-6);
+        // Firm: a new pluck.
         let mut i = interp();
-        let g = run(&mut i, &[(0, on(top - 2, 0.8)), (2000, on(top, 0.1))], 4000);
-        assert_eq!(plucks(&g).len(), 1, "{g:?}");
+        let g = run(
+            &mut i,
+            &[(0, on(52, 0.8)), (ms(500), on(54, v(52)))],
+            ms(600),
+        );
+        assert_eq!(plucks(&g).len(), 2);
+        assert_eq!(model_of(&g).note(), 42.0);
     }
 
+    /// A slide stays on the string the held note is on, inside that string's window, even
+    /// where a plucked note would go on another string; outside it the key is a new note on
+    /// its home string at its own velocity, never a ghost note (it used to be one).
     #[test]
-    fn legato_chain_compares_with_the_sounding_pluck() {
+    fn slides_stay_on_the_held_string_and_soft_new_notes_are_not_ghosts() {
+        // B1 (E string), then a soft D#2 (written 51; plucked, it would be on the A string).
         let mut i = interp();
+        let g = run(
+            &mut i,
+            &[(0, on(47, 0.8)), (ms(500), on(51, v(10)))],
+            ms(600),
+        );
+        assert_eq!(plucks(&g).len(), 1);
+        assert!(at(&g, ms(500)).iter().all(|x| x.string() == 0));
+        let m = model_of(&g);
+        assert_eq!((m.string, m.note()), (0, 39.0));
+        // Beyond the window (+6, not a double-stop interval): a pluck on the home string,
+        // fully stopped, at its own force, also with ghost notes on.
+        for vs in [1u8, 5, 10, 30, 51] {
+            let mut i = interp_with(InterpParams {
+                ghost_vel: 0.12,
+                ..InterpParams::default()
+            });
+            let g = run(
+                &mut i,
+                &[(0, on(46, 0.8)), (ms(500), on(52, v(vs)))],
+                ms(600),
+            );
+            assert_eq!(plucks(&g).len(), 2, "{g:?}");
+            let m = model_of(&g);
+            assert_eq!((m.string, m.note()), (1, 40.0));
+            assert_eq!(m.pressure(), 1.0, "vs {vs}");
+            let force = g.iter().rev().find_map(|x| match x.1 {
+                Gesture::Pluck { force, .. } => Some(force),
+                _ => None,
+            });
+            let p = InterpParams::default();
+            let want = v(vs).powf(p.velocity_curve).max(p.min_force);
+            assert!((force.unwrap() - want).abs() < 1e-6);
+            // The held note's string stops.
+            assert!(
+                at(&g, ms(500))
+                    .iter()
+                    .any(|g| matches!(g, Gesture::Damp { string: 0, .. }))
+            );
+        }
+    }
+
+    /// Each pair of a chain is decided on its own: soft notes slide with their own time, a
+    /// firm note plucks, the next soft note slides again, a leap off the string is new.
+    #[test]
+    fn chains_decide_each_pair() {
+        let p = InterpParams::default();
         let ev = [
             (0, on(52, 0.8)),
-            (1000, on(54, 0.5)),
-            (2000, on(56, 0.5)), // still 0.3 below the 0.8 pluck
+            (ms(350), on(53, v(19))),
+            (ms(500), off(52, 0.5)),
+            (ms(700), on(54, v(90))),
+            (ms(850), off(53, 0.5)),
+            (ms(1050), on(56, v(19))),
+            (ms(1200), off(54, 0.5)),
+            (ms(1400), on(64, v(19))),
+            (ms(1550), off(56, 0.5)),
         ];
-        let g = run(&mut i, &ev, 4000);
-        assert_eq!(plucks(&g).len(), 1);
-        // Two hammer-ons in a row on two fingers: the first finger is lifted and reused.
-        assert_eq!(model_of(&g).note(), 44.0);
+        let mut i = interp();
+        let g = run(&mut i, &ev, ms(1600));
+        assert_eq!(plucks(&g), [delay(), ms(700) + delay(), ms(1400) + delay()]);
+        let (s, semis, t) = slide_at(&g, ms(350));
+        assert_eq!((s, semis), (1, 8.0));
+        assert!((t - travel_for(slide_time(1, 19.0, p.slide_scale))).abs() < 1e-6);
+        let (s, semis, t) = slide_at(&g, ms(1050));
+        assert_eq!((s, semis), (1, 11.0));
+        assert!((t - travel_for(slide_time(2, 19.0, p.slide_scale))).abs() < 1e-6);
+        // Releasing the key under the top changes nothing that sounds.
+        for t in [ms(500), ms(850), ms(1200), ms(1550)] {
+            assert!(at(&g, t).iter().all(|g| !is_damp(g)), "{:?}", at(&g, t));
+        }
+        let m = model_of(&g);
+        assert_eq!((m.string, m.note()), (3, 52.0));
         assert_eq!(i.dropped(), 0);
     }
 
+    /// The second key's release with the held key still down slides back over the return
+    /// time, from where the finger is (no pluck, no impulse), at the release velocity.
     #[test]
-    fn note_over_held_key_otherwise_replucks() {
-        // Too loud for legato.
-        let mut i = interp();
-        let g = run(&mut i, &[(0, on(52, 0.8)), (2000, on(54, 0.75))], 4000);
-        let after: Vec<_> = g.iter().filter(|(t, _)| *t >= 2000).map(|x| x.1).collect();
-        assert!(
-            matches!(after.last().unwrap(), Gesture::Pluck { string: 2, .. }),
-            "{after:?}"
-        );
-        // No hammer impulse for a plucked note's finger.
-        assert!(
-            after
-                .iter()
-                .all(|g| !matches!(g, Gesture::Finger { impulse, .. } if *impulse != [0.0; 2]))
-        );
-        assert_eq!(model_of(&g).note(), 42.0);
-        // Interval too wide.
-        let mut i = interp();
-        let g = run(&mut i, &[(0, on(52, 0.8)), (2000, on(64, 0.3))], 4000);
-        let after: Vec<_> = g.iter().filter(|(t, _)| *t >= 2000).map(|x| x.1).collect();
-        assert!(
-            matches!(after.last().unwrap(), Gesture::Pluck { string: 3, .. }),
-            "{after:?}"
-        );
-        assert_eq!(model_of(&g).note(), 52.0);
-    }
-
-    /// Hammer-on then pull-off: the pull-off releases the upper finger with an impulse, lands
-    /// nothing with an impulse, and the lower contact sounds again.
-    #[test]
-    fn hammer_on_pull_off_pair_returns_to_the_lower_pitch() {
-        let mut i = interp();
-        let ev = [(0, on(52, 0.8)), (1000, on(55, 0.5)), (3000, off(55, 0.5))];
-        let g = run(&mut i, &ev, 5000);
-        let at_off: Vec<_> = g.iter().filter(|x| x.0 == 3000).map(|x| x.1).collect();
-        assert_eq!(at_off.len(), 1, "{at_off:?}");
-        assert!(matches!(
-            at_off[0],
-            Gesture::Finger { string: 2, finger: 1, target: FingerTarget::Released, impulse, .. }
-                if impulse == PULL_OFF_IMPULSE
-        ));
-        assert_eq!(model_of(&g).note(), 40.0);
-        assert_eq!(plucks(&g).len(), 1);
-        // Releasing a key that is not on top changes nothing that sounds.
-        let mut i = interp();
-        let ev = [(0, on(52, 0.8)), (1000, on(55, 0.5)), (3000, off(52, 0.5))];
-        let g = run(&mut i, &ev, 5000);
-        let before = model_of(&g[..g.iter().position(|x| x.0 >= 3000).unwrap_or(g.len())]);
-        assert_eq!(model_of(&g).note(), before.note());
-        assert_eq!(model_of(&g).note(), 43.0);
-        assert_eq!(i.held_count(), 1);
-    }
-
-    /// A pull-off never lands a finger with an impulse, whichever way the note was reached.
-    #[test]
-    fn pull_off_has_no_landing_impulse() {
-        for ev in [
-            // After a slide up (no lower finger left: one lands silently first).
-            vec![(0, on(52, 0.8)), (1000, on(55, 0.1)), (3000, off(55, 0.5))],
-            // After a hammer-on.
-            vec![(0, on(52, 0.8)), (1000, on(55, 0.5)), (3000, off(55, 0.5))],
-            // Downward legato at hammer velocity is itself a pull-off.
-            vec![(0, on(59, 0.8)), (3000, on(57, 0.5))],
-            // Back to the open string.
-            vec![(0, on(50, 0.8)), (1000, on(52, 0.5)), (3000, off(52, 0.5))],
+    fn release_returns_to_the_held_key() {
+        for (second, rv, from_above) in [
+            (54u8, 64u8, true),
+            (54, 20, true),
+            (54, 127, true),
+            (50, 64, false),
+            (50, 127, false),
+            (50, 1, false),
         ] {
+            for vs in [10u8, 40, 100] {
+                let mut i = interp();
+                let ev = [
+                    (0, on(52, 0.8)),
+                    (ms(500), on(second, v(vs))),
+                    (ms(1000), off(second, v(rv))),
+                ];
+                let g = run(&mut i, &ev, ms(1100));
+                let (s, semis, t) = slide_at(&g, ms(1000));
+                assert_eq!((s, semis), (1, 7.0));
+                let want = travel_for(return_time(rv as f32, from_above));
+                assert!((t - want).abs() < 1e-6, "{second} rv {rv}: {t} vs {want}");
+                assert_eq!(model_of(&g).note(), 40.0);
+                assert_eq!(plucks(&g).len(), if vs > 51 { 2 } else { 1 });
+            }
+        }
+        // The pedal does not change it.
+        let mut i = interp();
+        let ev = [
+            (0, cc(64, 1.0)),
+            (10, on(52, 0.8)),
+            (ms(500), on(54, v(10))),
+            (ms(1000), off(54, 0.5)),
+        ];
+        let g = run(&mut i, &ev, ms(1100));
+        let (_, semis, t) = slide_at(&g, ms(1000));
+        assert_eq!(semis, 7.0);
+        assert!((t - travel_for(return_time(63.5, true))).abs() < 1e-6);
+    }
+
+    /// A second note on another string, released while the held key is down, rings on; the
+    /// held key does not come back, a note over it is decided as with nothing held, and its
+    /// release ends the ringing note.
+    #[test]
+    fn released_note_on_another_string_rings_on() {
+        let mut i = interp();
+        let ev = [
+            (0, on(52, 0.8)),
+            (ms(500), on(58, v(100))),
+            (ms(1000), off(58, 0.5)),
+            (ms(1500), off(52, 0.5)),
+        ];
+        let g = run(&mut i, &ev, ms(1600));
+        assert!(at(&g, ms(1000)).is_empty(), "{:?}", at(&g, ms(1000)));
+        assert!(matches!(
+            at(&g, ms(1500))[..],
+            [Gesture::Damp { string: 2, .. }]
+        ));
+        assert_eq!(model_of(&g).note(), 46.0);
+        // A soft note over the silent held key: a pluck.
+        let mut i = interp();
+        let ev = [
+            (0, on(52, 0.8)),
+            (ms(500), on(58, v(100))),
+            (ms(1000), off(58, 0.5)),
+            (ms(1500), on(54, v(30))),
+        ];
+        let g = run(&mut i, &ev, ms(1600));
+        assert_eq!(plucks(&g).len(), 3);
+        assert_eq!(model_of(&g).note(), 42.0);
+    }
+
+    /// A key released at most `legato_grace_s` before the next key-down still counts as
+    /// held (the damping it started is cancelled); later, the next key plucks.
+    #[test]
+    fn legato_grace_after_key_up() {
+        for (gap_ms, slides) in [(0u64, true), (5, true), (6, true), (7, false), (20, false)] {
             let mut i = interp();
-            let g = run(&mut i, &ev, 5000);
-            let at: Vec<_> = g.iter().filter(|x| x.0 == 3000).map(|x| x.1).collect();
-            let landings = at.iter().filter(|g| {
-                matches!(g, Gesture::Finger { target: FingerTarget::Contact { .. }, impulse, .. } if *impulse != [0.0; 2])
-            });
-            assert_eq!(landings.count(), 0, "{at:?}");
-            assert!(
-                at.iter().any(|g| matches!(g, Gesture::Finger { target: FingerTarget::Released, impulse, .. } if *impulse == PULL_OFF_IMPULSE)),
-                "{at:?}"
+            let t = ms(500);
+            let ev = [
+                (0, on(52, 0.8)),
+                (t, off(52, 0.5)),
+                (t + ms(gap_ms), on(54, v(20))),
+            ];
+            let g = run(&mut i, &ev, ms(700));
+            assert_eq!(plucks(&g).len(), if slides { 1 } else { 2 }, "gap {gap_ms}");
+            if slides {
+                slide_at(&g, t + ms(gap_ms));
+                if gap_ms > 0 {
+                    assert!(
+                        matches!(at(&g, t + ms(gap_ms))[0], Gesture::Damp { string: 1, amount, time_s } if amount == 0.0 && time_s == CATCH_S)
+                    );
+                }
+            }
+            assert_eq!(model_of(&g).note(), 42.0);
+        }
+        // Under the pedal no damping was sent, so none is cancelled; the grace is the same.
+        let mut i = interp();
+        let ev = [
+            (0, cc(64, 1.0)),
+            (10, on(52, 0.8)),
+            (ms(500), off(52, 0.5)),
+            (ms(505), on(54, v(20))),
+        ];
+        let g = run(&mut i, &ev, ms(700));
+        assert!(at(&g, ms(500)).is_empty());
+        assert_eq!(at(&g, ms(505)).len(), 1);
+        slide_at(&g, ms(505));
+    }
+
+    /// A held key younger than `near_simult_s` does not slide: the next key plucks.
+    #[test]
+    fn young_held_note_plucks() {
+        for (age_ms, slides) in [(5u64, false), (39, false), (40, true), (60, true)] {
+            let mut i = interp();
+            let g = run(
+                &mut i,
+                &[(0, on(52, 0.8)), (ms(age_ms), on(54, v(10)))],
+                ms(200),
             );
-            let want = match ev.last().unwrap().1 {
-                MidiEvent::NoteOn { key, .. } => key,
-                _ => match ev[0].1 {
-                    MidiEvent::NoteOn { key, .. } => key,
-                    _ => unreachable!(),
-                },
-            };
-            assert_eq!(model_of(&g).note(), want as f32 - 12.0, "{g:?}");
+            assert_eq!(plucks(&g).len(), if slides { 1 } else { 2 }, "age {age_ms}");
+            assert_eq!(model_of(&g).note(), 42.0);
         }
     }
 
     /// A key only moves or lifts its own fingers, on its own string.
     #[test]
     fn key_ownership_across_strings() {
-        // Key 47 (B1) on the A string; key 52 (E2, loud) plucked on the D string.
-        let base = [(0u64, on(47, 0.8)), (2000, on(52, 0.9))];
-        // Releasing the lower key: nothing on the D string, nothing that sounds changes.
+        // Key 45 (A1) on the E string; key 53 (F2, firm; +8 is not a double stop) plucked on
+        // the A string.
+        let base = [(0u64, on(45, 0.8)), (2000, on(53, 0.9))];
+        // Releasing the lower key: nothing that sounds changes.
         let mut i = interp();
         let mut ev = base.to_vec();
-        ev.push((4000, off(47, 0.5)));
+        ev.push((4000, off(45, 0.5)));
         let g = run(&mut i, &ev, 6000);
-        let at: Vec<_> = g.iter().filter(|x| x.0 == 4000).map(|x| x.1).collect();
-        assert!(at.iter().all(|g| g.string() == 1 && !is_damp(g)), "{at:?}");
-        assert_eq!(model_of(&g).note(), 40.0);
+        assert!(at(&g, 4000).iter().all(|g| g.string() == 0 && !is_damp(g)));
+        assert_eq!(model_of(&g).note(), 41.0);
         // Then releasing the top key damps only its own string.
         let mut ev = ev.clone();
-        ev.push((5000, off(52, 0.5)));
+        ev.push((5000, off(53, 0.5)));
         let mut i = interp();
         let g = run(&mut i, &ev, 6000);
-        let at: Vec<_> = g.iter().filter(|x| x.0 == 5000).map(|x| x.1).collect();
-        assert!(
-            matches!(at[..], [Gesture::Damp { string: 2, .. }]),
-            "{at:?}"
-        );
-        // Releasing the top key first: back to B1, which the D string cannot reach, so the
-        // left hand taps it on the A string and the D string stops.
+        assert!(matches!(
+            at(&g, 5000)[..],
+            [Gesture::Damp { string: 1, .. }]
+        ));
+        // Releasing the top key first: A1 is outside the A string's window, so F2 rings on.
         let mut ev = base.to_vec();
-        ev.push((4000, off(52, 0.5)));
+        ev.push((4000, off(53, 0.5)));
         let mut i = interp();
         let g = run(&mut i, &ev, 6000);
-        let at: Vec<_> = g.iter().filter(|x| x.0 == 4000).map(|x| x.1).collect();
-        assert!(
-            at.iter().all(|g| g.string() == 1 || g.string() == 2),
-            "{at:?}"
-        );
-        assert!(
-            matches!(at[0], Gesture::Damp { string: 2, amount, .. } if amount == 1.0),
-            "{at:?}"
-        );
-        assert!(at.iter().any(|g| matches!(g, Gesture::Finger { string: 1, target: FingerTarget::Contact { .. }, impulse, .. } if *impulse == HAMMER_IMPULSE)));
+        assert!(at(&g, 4000).is_empty(), "{:?}", at(&g, 4000));
         let m = model_of(&g);
-        assert_eq!((m.string, m.note()), (1, 35.0));
-        assert_eq!(plucks(&g).len(), 2);
-        // Then releasing B1 damps the A string.
+        assert_eq!((m.string, m.note()), (1, 41.0));
+        // Then releasing A1 damps the A string, which is the one sounding.
         let mut ev = ev.clone();
-        ev.push((5000, off(47, 0.5)));
+        ev.push((5000, off(45, 0.5)));
         let mut i = interp();
         let g = run(&mut i, &ev, 6000);
-        let at: Vec<_> = g.iter().filter(|x| x.0 == 5000).map(|x| x.1).collect();
-        assert!(
-            matches!(at[..], [Gesture::Damp { string: 1, .. }]),
-            "{at:?}"
-        );
+        assert!(matches!(
+            at(&g, 5000)[..],
+            [Gesture::Damp { string: 1, .. }]
+        ));
     }
 
-    /// The sounding pitch after every event equals the old single-string interpreter's:
-    /// the most recent held key, or the last key when nothing is held.
+    /// After every event the sounding pitch is the newest key after a note-on; after the top
+    /// key's release it is the key now on top or what was sounding; otherwise unchanged.
     #[test]
-    fn sounding_pitch_follows_the_old_rules() {
+    fn sounding_pitch_follows_the_keys() {
         let mut rng = 0x1234_5678u64;
         let mut next = || {
             rng ^= rng << 13;
@@ -1494,30 +2154,48 @@ mod tests {
         for _ in 0..200 {
             let mut i = interp();
             let mut held: Vec<u8> = Vec::new();
-            let mut last = 0u8;
             let mut m = Model::default();
             let mut t = 0u64;
+            let mut hist: Vec<String> = Vec::new();
             for _ in 0..30 {
-                t += 300;
+                t += 300 + next() % 4000;
                 let key = 40 + (next() % 40) as u8;
-                let ev = if next() % 3 == 0 && !held.is_empty() {
+                let before = m.note();
+                let (ev, top_off) = if next() % 3 == 0 && !held.is_empty() {
                     let k = held[(next() % held.len() as u64) as usize];
+                    let was_top = held.last() == Some(&k);
                     held.retain(|&h| h != k);
-                    off(k, 0.5)
+                    (off(k, (next() % 128) as f32 / 127.0), was_top)
                 } else {
                     held.retain(|&h| h != key);
                     held.push(key);
-                    last = key;
-                    on(key, (next() % 100) as f32 / 100.0 + 0.01)
+                    (on(key, (next() % 127 + 1) as f32 / 127.0), false)
                 };
-                for (_, g) in run_from(&mut i, t, ev) {
-                    m.apply(&g);
+                let gs: Vec<Gesture> = run_from(&mut i, t, ev).into_iter().map(|x| x.1).collect();
+                for g in &gs {
+                    m.apply(g);
                 }
-                let want = held.last().copied().unwrap_or(last);
-                if let Some(&top) = held.last() {
-                    last = top;
+                hist.push(format!("{ev:?} -> {gs:?}"));
+                // The line's string: after a double stop's upper key goes up the line is back
+                // on the held string without a new pluck.
+                m.string = i.sounding_string();
+                let after = m.note();
+                match ev {
+                    MidiEvent::NoteOn { key, .. } => {
+                        assert_eq!(after, key as f32 - 12.0, "after {ev:?}, events {hist:#?}")
+                    }
+                    _ if top_off && !held.is_empty() => {
+                        let back = *held.last().unwrap() as f32 - 12.0;
+                        assert!(
+                            after == back || after == before,
+                            "after {ev:?}, held {held:?}: {after}, events {hist:#?}"
+                        );
+                    }
+                    _ => assert_eq!(
+                        after, before,
+                        "after {ev:?}, held {held:?}, events {hist:#?}"
+                    ),
                 }
-                assert_eq!(m.note(), want as f32 - 12.0, "after {ev:?}, held {held:?}");
             }
             assert_eq!(i.dropped(), 0);
         }
@@ -1545,7 +2223,7 @@ mod tests {
             let mut i = interp();
             let g = run(&mut i, &[(0, on(52, 0.8)), (2000, off(52, rv))], 3000);
             assert!(
-                matches!(g.last().unwrap(), (2000, Gesture::Damp { string: 2, amount, time_s }) if *amount == 1.0 && (*time_s - p.lift_s).abs() < 1e-6),
+                matches!(g.last().unwrap(), (2000, Gesture::Damp { string: 1, amount, time_s }) if *amount == 1.0 && (*time_s - p.lift_s).abs() < 1e-6),
                 "{g:?}"
             );
             // Damping keeps the finger where it is.
@@ -1600,7 +2278,7 @@ mod tests {
         let g = run(&mut i, &ev, 5000);
         assert!(!g.iter().any(|(t, _)| *t == 2000));
         assert!(
-            matches!(g.last().unwrap(), (4000, Gesture::Damp { string: 2, amount, time_s }) if *amount == 1.0 && *time_s == InterpParams::default().lift_s)
+            matches!(g.last().unwrap(), (4000, Gesture::Damp { string: 1, amount, time_s }) if *amount == 1.0 && *time_s == InterpParams::default().lift_s)
         );
     }
 
@@ -1622,7 +2300,6 @@ mod tests {
     #[test]
     fn pedal_pressed_after_note_off_catches_the_note() {
         let mut i = interp();
-        let ms = |t: u64| t * 48;
         let ev = [
             (0, on(47, 0.8)),
             (ms(500), off(47, 0.5)),
@@ -1635,7 +2312,7 @@ mod tests {
         assert!(matches!(after[0], (t, g) if *t == ms(500) && is_damp(g)));
         // The finger presses again where it was: damping stops, the pitch is unchanged.
         assert!(
-            matches!(after[1], (t, Gesture::Damp { string: 1, amount, time_s }) if *t == ms(530) && *amount == 0.0 && *time_s == CATCH_S)
+            matches!(after[1], (t, Gesture::Damp { string: 0, amount, time_s }) if *t == ms(530) && *amount == 0.0 && *time_s == CATCH_S)
         );
         assert!(matches!(after[2], (t, g) if *t == ms(2030) && is_damp(g)));
         assert_eq!(model_of(&g).note(), 35.0);
@@ -1658,7 +2335,6 @@ mod tests {
     #[test]
     fn notes_under_a_held_pedal_pluck_normally_and_replace() {
         let mut i = interp();
-        let ms = |t: u64| t * 48;
         let mut ev = vec![(0, cc(64, 1.0))];
         let keys = [45u8, 47, 50, 52];
         for (k, key) in keys.into_iter().enumerate() {
@@ -1668,10 +2344,10 @@ mod tests {
         }
         let g = run(&mut i, &ev, ms(2500));
         assert_eq!(plucks(&g).len(), 4, "{g:?}");
-        // 45 and 47 share the A string; 50 moves to the D string (damping A), 52 stays on D.
+        // 45 and 47 share the E string; 50 moves to the A string (damping E), 52 stays on A.
         let damps: Vec<_> = g.iter().filter(|(_, g)| is_damp(g)).collect();
         assert_eq!(damps.len(), 1, "{damps:?}");
-        assert!(matches!(damps[0], (t, Gesture::Damp { string: 1, .. }) if *t == ms(1100)));
+        assert!(matches!(damps[0], (t, Gesture::Damp { string: 0, .. }) if *t == ms(1100)));
         let mut m = Model::default();
         let mut notes = Vec::new();
         for (_, gg) in &g {
@@ -1689,11 +2365,10 @@ mod tests {
             pedal_mode: PedalMode::ForceLegato,
             ..Default::default()
         });
-        let ev = [(0, cc(64, 1.0)), (10, on(52, 0.8)), (2000, on(54, 1.0))];
-        let g = run(&mut i, &ev, 4000);
-        let after: Vec<_> = g.iter().filter(|(t, _)| *t >= 2000).collect();
-        assert_eq!(after.len(), 1);
-        assert!(matches!(after[0].1, Gesture::Finger { .. }));
+        let ev = [(0, cc(64, 1.0)), (10, on(52, 0.8)), (ms(500), on(54, 1.0))];
+        let g = run(&mut i, &ev, ms(600));
+        assert_eq!(at(&g, ms(500)).len(), 1);
+        slide_at(&g, ms(500));
     }
 
     #[test]
@@ -1715,14 +2390,22 @@ mod tests {
 
     #[test]
     fn soft_pluck_is_a_ghost_note() {
-        for key in [52u8, 45] {
+        let ghosts = InterpParams {
+            ghost_vel: 0.12,
+            ..InterpParams::default()
+        };
+        for key in [52u8, 40] {
             // Stopped, and open (a finger rests at the nut).
-            let mut i = interp();
+            let mut i = interp_with(ghosts);
             let g = run(&mut i, &[(0, on(key, 0.05))], 1000);
             let m = model_of(&g);
             assert!(m.pressure() < 0.5, "{g:?}");
             assert_eq!(m.note(), key as f32 - 12.0);
             assert!(matches!(g.last().unwrap().1, Gesture::Pluck { .. }));
+            // Off by default, as SWAM: a soft key is an ordinary, fully stopped note.
+            let mut i = interp();
+            let g = run(&mut i, &[(0, on(key, 0.05))], 1000);
+            assert_eq!(model_of(&g).pressure(), 1.0, "{g:?}");
         }
     }
 
@@ -1761,22 +2444,23 @@ mod tests {
     }
 
     #[test]
-    fn retargeted_or_pulled_off_note_never_plucks_late() {
+    fn retargeted_or_returned_note_never_plucks_late() {
         let p = InterpParams {
             pluck_delay_s: 0.02,
+            near_simult_s: 0.0,
             ..Default::default()
         };
-        // Legato retarget inside the pluck delay: the pluck comes first, at the old pitch.
+        // Slide inside the pluck delay: the pluck comes first, at the old pitch.
         let mut i = interp_with(p);
-        let g = run(&mut i, &[(0, on(52, 0.8)), (100, on(54, 0.5))], 5000);
+        let g = run(&mut i, &[(0, on(52, 0.8)), (100, on(54, v(20)))], 5000);
         assert_eq!(g.len(), 3, "{g:?}");
-        assert_eq!(model_of(&g[..1]).semis(2), 2.0);
+        assert_eq!(model_of(&g[..1]).semis(1), 7.0);
         assert!(matches!(g[1], (100, Gesture::Pluck { .. })), "{g:?}");
         assert!(matches!(g[2], (100, Gesture::Finger { .. })));
         assert_eq!(model_of(&g).note(), 42.0);
-        // Pull-off inside the pluck delay.
+        // Return inside the pluck delay.
         let mut i = interp_with(p);
-        let ev = [(0, on(52, 0.8)), (2000, on(57, 0.9)), (2100, off(57, 0.5))];
+        let ev = [(0, on(52, 0.8)), (2000, on(54, 0.9)), (2100, off(54, 0.5))];
         let g = run(&mut i, &ev, 5000);
         assert_eq!(plucks(&g), [960, 2100]);
         assert_eq!(model_of(&g).note(), 40.0);

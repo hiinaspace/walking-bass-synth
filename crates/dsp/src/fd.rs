@@ -36,11 +36,18 @@
 //! [`Pol`]; the contact coefficients are shared, so a second polarisation (and a fingerboard
 //! barrier acting per point after the linear update) adds a second `Pol` without touching
 //! the contact code.
+//!
+//! **Output match.** [`CoreMatch`] is a fixed shelf chain fitted so the bare FD string's
+//! long-term spectrum on the four takes matches the bare waveguide's, which is what the body
+//! bank was fitted against: the scheme loses far more above 500 Hz. The engine's core
+//! ([`Switch`](crate::switch::Switch)) runs it on this core's bridge force; [`Fd`]'s own
+//! output (and every test of the core alone) is the raw force.
 
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::gesture::{
-    BridgeForce, CoreParam, FINGERS, FingerTarget, Gesture, OPEN_HZ, StringCore, Tunable,
+    BridgeForce, CoreParam, FINGERS, FingerTarget, GLIDE_PEAK_SPEED, Gesture, MAX_DAMP_AMOUNT,
+    OPEN_HZ, StringCore, Tunable, glide_progress,
 };
 
 /// Speaking length, nut to bridge, metres.
@@ -77,7 +84,7 @@ pub const PLUCK_MAX_N: f64 = 8.0;
 /// Width of the plucking finger, metres (limited to the sounding segment).
 pub const PLUCK_WIDTH_M: f64 = 0.02;
 /// The plucking finger lets go over this time.
-pub const PLUCK_RELEASE_S: f64 = 0.001;
+pub const PLUCK_RELEASE_S: f64 = 0.0003;
 /// Gesture limit: shortest pluck load time.
 pub const MIN_LOAD_S: f64 = 0.0005;
 /// Impulse of a hammer-on or pull-off with normalised impulse 1, N s.
@@ -86,6 +93,55 @@ pub const IMPULSE_NS: f64 = 0.01;
 pub const IMPULSE_S: f64 = 0.001;
 /// Bridge force (N) to engine units.
 pub const OUT_GAIN: f64 = 0.0102;
+
+/// Output match: first-order shelves `(zero Hz, pole Hz)`, each `(s/wz + 1)/(s/wp + 1)`
+/// (unity at DC), fitted by least squares so the bare FD string's third-octave LTAS on the four
+/// takes matches the bare waveguide's within 1.9 dB rms (30 Hz-8.5 kHz, 48 kHz, release
+/// [`PLUCK_RELEASE_S`]). Net: +12 dB/octave from 194 Hz to 1.3 kHz, flattening above 4.9 kHz.
+pub const CORE_MATCH: [(f64, f64); 3] = [(194.2, 1298.7), (194.2, 1298.7), (4878.9, 1298.7)];
+/// Gain after [`CORE_MATCH`]: the fit's mean offset (-7.6 dB) plus +3.8 dB. With
+/// [`PLUCK_GAIN_DB`] it puts the FD core's four takes within 1 dB of SWAM's integrated loudness.
+pub const CORE_MATCH_GAIN: f64 = 0.6464;
+
+/// [`CORE_MATCH`] at one sample rate: bilinear transform, prewarped at each corner.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CoreMatch {
+    c: [(f64, f64, f64); 3],
+    z: [(f64, f64); 3],
+}
+
+impl CoreMatch {
+    pub fn prepare(&mut self, fs: f64) {
+        let nyq = 0.49 * fs;
+        for (c, &(fz, fp)) in self.c.iter_mut().zip(CORE_MATCH.iter()) {
+            let iz = 1.0 / (std::f64::consts::PI * fz.min(nyq) / fs).tan();
+            let ip = 1.0 / (std::f64::consts::PI * fp.min(nyq) / fs).tan();
+            let a0 = ip + 1.0;
+            *c = ((iz + 1.0) / a0, (1.0 - iz) / a0, (1.0 - ip) / a0);
+        }
+        self.reset();
+    }
+
+    pub fn reset(&mut self) {
+        self.z = [(0.0, 0.0); 3];
+    }
+
+    #[inline]
+    pub fn tick(&mut self, x: f64) -> f64 {
+        // A silent core feeds exact zeros: let the tail end instead of going denormal.
+        if x == 0.0 && self.z[2].1.abs() < 1e-20 {
+            self.reset();
+            return 0.0;
+        }
+        let mut v = x;
+        for (&(b0, b1, a1), z) in self.c.iter().zip(self.z.iter_mut()) {
+            let y = b0 * v + b1 * z.0 - a1 * z.1;
+            *z = (v, y);
+            v = y;
+        }
+        v * CORE_MATCH_GAIN
+    }
+}
 
 const MAX_IMPULSE: f64 = 4.0;
 const HF_HZ: f64 = 2000.0;
@@ -115,17 +171,18 @@ const STOP_EXTRA_DB_S: [[f64; TABLE_LEN]; 4] = [
 
 /// Pluck level correction, dB, per string and whole semitone 0..=25 (linear in between), so
 /// a pluck sounds as loud as on the waveguide (RMS over the first 300 ms after the pluck,
-/// attack included, velocity 80, through the body). Fitted at 48 kHz by
-/// `examples/fd_decay_sweep.rs level`. Without it the FD string fell up to 19 dB behind at
-/// the top of the G string (it decays faster there, as SWAM does, and its bridge force falls
-/// above about 200 Hz). A later window (50-350 ms) boosted those notes so far that their
-/// attack reached the output limiter.
+/// attack included, velocity 80, through the body and [`CoreMatch`]), except that its peak
+/// (first 150 ms) may pass the waveguide's by at most 1 dB; then all lowered 0.4 dB so the
+/// takes match SWAM's loudness (`tests/fd.rs` checks the rule with that offset). Fitted at 48 kHz by
+/// `examples/fd_decay_sweep.rs level`. High FD notes decay faster than the waveguide's (as
+/// SWAM's do), so an RMS match alone put their attacks up to 7 dB over the waveguide's and
+/// into the output limiter; with the peak cap they are up to about 6 dB quieter in RMS.
 #[rustfmt::skip]
 const PLUCK_GAIN_DB: [[f64; TABLE_LEN]; 4] = [
-    [-0.3, 0.1, 0.3, 0.3, 0.0, 0.1, 0.1, 0.1, -0.1, 0.1, 0.2, 0.6, 1.0, 1.4, 1.6, 1.5, 1.1, 0.8, 0.8, 1.5, 2.4, 2.9, 3.1, 3.1, 3.2, 3.5],
-    [-0.2, 0.1, 0.1, -0.1, 0.1, 0.2, 0.5, 1.0, 1.4, 1.5, 1.5, 1.1, 0.8, 0.8, 1.5, 2.4, 2.9, 3.1, 3.1, 3.2, 3.5, 4.1, 5.1, 5.5, 5.8, 6.2],
-    [-0.3, 0.5, 1.0, 1.4, 1.5, 1.4, 1.1, 0.8, 0.8, 1.5, 2.4, 2.9, 3.0, 3.1, 3.1, 3.5, 4.1, 5.1, 5.5, 5.8, 6.2, 6.8, 7.6, 8.4, 8.9, 9.2],
-    [1.0, 1.1, 0.8, 0.8, 1.5, 2.4, 2.9, 3.0, 3.1, 3.1, 3.5, 4.1, 5.0, 5.5, 5.8, 6.1, 6.7, 7.6, 8.4, 8.9, 9.2, 9.6, 10.1, 11.0, 11.8, 11.5],
+    [1.0, 1.1, 1.0, 1.1, 1.4, 1.8, 1.6, 1.7, 1.8, 2.2, 2.1, 1.9, 1.6, 1.5, 1.5, 1.7, 1.8, 2.0, 2.0, 1.8, 1.9, 1.9, 1.6, 1.5, 0.9, -0.2],
+    [1.2, 1.6, 1.6, 1.8, 2.1, 2.1, 1.9, 1.6, 1.5, 1.5, 1.6, 1.7, 1.9, 2.0, 1.7, 1.9, 1.9, 1.6, 1.4, 0.8, -0.1, 0.4, 1.6, 1.2, -0.1, -0.6],
+    [1.3, 1.8, 1.6, 1.5, 1.5, 1.6, 1.6, 1.9, 1.9, 1.7, 1.8, 1.9, 1.6, 1.4, 0.6, 0.0, 0.5, 1.6, 1.1, -0.1, -0.5, -0.9, -1.5, -2.1, -1.3, -0.6],
+    [1.0, 1.6, 1.9, 1.9, 1.7, 1.8, 1.9, 1.5, 1.3, 0.5, -0.2, 0.6, 1.5, 1.0, -0.1, -0.5, -0.9, -1.4, -2.1, -1.4, -0.6, -1.0, -1.4, -1.3, -2.8, -3.2],
 ];
 
 /// Entries in the per-semitone tables: 0..=MAX_SEMIS.
@@ -1260,7 +1317,7 @@ impl Fd {
                     let from = c.semis;
                     if (semis - c.glide_to).abs() > 1e-9 || (c.glide_n == 0 && semis != from) {
                         let dx = (self.x_of(semis) - self.x_of(from)).abs();
-                        let min_t = 1.5 * dx / MAX_FINGER_SPEED;
+                        let min_t = GLIDE_PEAK_SPEED * dx / MAX_FINGER_SPEED;
                         let t = fin(travel_s, 0.0).clamp(0.0, 10.0).max(min_t);
                         let c = &mut self.contacts[ci];
                         c.glide_from = from;
@@ -1350,7 +1407,7 @@ impl Fd {
             if c2.glide_n > 0 {
                 c2.glide_i += 1;
                 let s = (c2.glide_i as f64 / c2.glide_n as f64).min(1.0);
-                let sh = s * s * (3.0 - 2.0 * s);
+                let sh = glide_progress(s);
                 c2.semis = c2.glide_from + (c2.glide_to - c2.glide_from) * sh;
                 if c2.glide_i >= c2.glide_n {
                     c2.semis = c2.glide_to;
@@ -1656,6 +1713,9 @@ impl StringCore for Fd {
         self.pull = Force::default();
         self.silent = true;
         self.quiet_count = 0;
+        // The update cadences restart too, so a render after `reset` matches a fresh one.
+        self.s0_count = 0;
+        self.tick_count = 0;
         self.s0 = self.s0_base;
         self.full_rebuild = true;
         if self.g.is_some() {
@@ -1730,7 +1790,7 @@ impl StringCore for Fd {
                     0.05
                 };
                 let amount = if amount.is_finite() {
-                    amount.clamp(0.0, 1.0) as f64
+                    amount.clamp(0.0, MAX_DAMP_AMOUNT) as f64
                 } else {
                     1.0
                 };

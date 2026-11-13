@@ -155,7 +155,7 @@ fn cstr(a: &[c_char]) -> String {
 }
 
 /// The scripted performance: (absolute sample, event). Keys in the default convention
-/// (40 = E1). Includes a hammer-on, a CC11 (ignored by default) and the sustain pedal
+/// (40 = E1). Includes a slide, a CC11 (ignored by default) and the sustain pedal
 /// (let ring by default: down, a note released under it, up), sample-accurate offsets
 /// inside blocks.
 fn script() -> Vec<(u64, Ev)> {
@@ -166,7 +166,7 @@ fn script() -> Vec<(u64, Ev)> {
         (s(0.5), midi(0, [0xB0, 11, 100])),
         (s(0.5), midi(0, [0xB0, 64, 127])),
         (s(0.5), note(true, 0, 45, 0.75)),
-        (s(0.75), note(true, 0, 47, 0.45)), // hammer-on over held A1
+        (s(0.75), note(true, 0, 47, 0.3)), // a soft key over held A1: a slide
         (s(0.95), note(false, 0, 45, 0.5)),
         (s(0.96), note(false, 0, 47, 1.0)),
         (s(1.0), midi(0, [0x90, 52, 90])), // raw MIDI note-on

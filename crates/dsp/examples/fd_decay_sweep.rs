@@ -9,8 +9,11 @@
 //!   the extra damping each note needs to reach the target curve below. Run with the table
 //!   set to zero for a fresh fit; with the table in place it prints the residual.
 //! - `level` (`PLUCK_GAIN_DB`): plays the same note on the waveguide and prints the gain the
-//!   FD pluck needs for the same RMS over the first 300 ms after the pluck (attack included,
-//!   so a fast-decaying high note is not boosted into the limiter). Fit `decay` first:
+//!   FD pluck needs for the same RMS over the first 300 ms after the pluck (attack included),
+//!   but never so much that its peak (first 150 ms) passes the waveguide's by more than
+//!   [`PEAK_ALLOW_DB`]: high FD notes decay faster and would otherwise be boosted into the
+//!   limiter. The table in `src/fd.rs` then sits 0.4 dB lower (the takes' loudness match),
+//!   so with it in place every residual reads about +0.4. Fit `decay` first:
 //!   the level depends on it. Run with the table set to zero for a fresh fit (the core is
 //!   linear, so one pass is exact); with it in place it prints the residual.
 //!
@@ -66,9 +69,18 @@ fn rms_db(x: &[f32]) -> f64 {
     10.0 * (p + 1e-30).log10()
 }
 
+/// In `level`, how far (dB) an FD note's peak may pass the waveguide's.
+pub const PEAK_ALLOW_DB: f64 = 1.0;
+
 /// One held note on `core`: (level drop in dB/s from 0.1 s to 0.9 s after its audio onset,
-/// RMS level in dB over the first 300 ms after the pluck).
-pub fn held_note(e: &mut Engine, core: f64, string: u8, semis: f32, velocity: f32) -> (f64, f64) {
+/// RMS level in dB over the first 300 ms after the pluck, peak in dB over the first 150 ms).
+pub fn held_note(
+    e: &mut Engine,
+    core: f64,
+    string: u8,
+    semis: f32,
+    velocity: f32,
+) -> (f64, f64, f64) {
     let fs = e.sample_rate();
     e.set_param(Param::Core, core);
     e.reset();
@@ -108,7 +120,7 @@ pub fn held_note(e: &mut Engine, core: f64, string: u8, semis: f32, velocity: f3
         rms_db(&x[c - w / 2..c + w / 2])
     };
     let rms = rms_db(&x[..(0.3 * fs) as usize]);
-    ((at(0.1) - at(0.9)) / 0.8, rms)
+    ((at(0.1) - at(0.9)) / 0.8, rms, 20.0 * (pk as f64).log10())
 }
 
 fn main() {
@@ -152,14 +164,15 @@ fn main() {
         }
         "level" => {
             println!(
-                "// FD minus waveguide (dB, RMS 0-300 ms, velocity 80) per semitone 0..={top}"
+                "// FD minus waveguide (dB, RMS 0-300 ms or peak - {PEAK_ALLOW_DB} dB, whichever \
+                 is higher, velocity 80) per semitone 0..={top}"
             );
             for s in 0..STRINGS {
                 let diff: Vec<f64> = (0..=top)
                     .map(|st| {
-                        let fd = held_note(&mut e, 1.0, s as u8, st as f32, vel).1;
-                        let wg = held_note(&mut e, 0.0, s as u8, st as f32, vel).1;
-                        fd - wg
+                        let fd = held_note(&mut e, 1.0, s as u8, st as f32, vel);
+                        let wg = held_note(&mut e, 0.0, s as u8, st as f32, vel);
+                        (fd.1 - wg.1).max(fd.2 - wg.2 - PEAK_ALLOW_DB)
                     })
                     .collect();
                 let resid: Vec<String> = diff.iter().map(|d| format!("{d:+.1}")).collect();

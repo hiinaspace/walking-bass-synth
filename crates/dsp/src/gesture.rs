@@ -26,7 +26,9 @@ pub enum Gesture {
     ///
     /// `Contact` on a released slot: the finger lands (`impulse` != 0 makes it a hammer-on).
     /// `Contact` on a slot already in contact: it moves there over `travel_s` while pressed (a
-    /// slide; 0 = as fast as the core allows). `Released`: the finger leaves over
+    /// slide along [`glide_progress`], linear in semitones with eased ends; 0 = as fast as the
+    /// core allows); a new target during a move starts from where the finger is now.
+    /// `Released`: the finger leaves over
     /// `pressure_s`; `impulse` != 0 makes it a pull-off pluck. Releasing does NOT damp.
     ///
     /// The sounding length is set by the contact nearest the bridge (the highest `semis`);
@@ -44,7 +46,8 @@ pub enum Gesture {
     },
     /// Left hand relaxes onto the string: the explicit end-of-note damping. `amount` 0 = none
     /// (also cancels a damping in progress: the pedal catching a note), 1 = the calibrated
-    /// note-off rate, reached over `time_s`.
+    /// note-off rate, reached over `time_s`. Amounts above 1 damp faster in proportion, up
+    /// to [`MAX_DAMP_AMOUNT`] (the hand stopping a string the line has left).
     Damp {
         string: u8,
         amount: f32,
@@ -117,6 +120,43 @@ pub trait Tunable {
     /// Choose the string model, for a core that holds more than one (0 = waveguide,
     /// 1 = finite difference). Single-model cores ignore it.
     fn select_core(&mut self, _index: u32) {}
+}
+
+/// Largest `Damp` amount a core honours (larger values are clamped to it).
+pub const MAX_DAMP_AMOUNT: f32 = 4.0;
+
+/// Fraction of a finger move's `travel_s` spent speeding up, and again slowing down. In
+/// between the sounding pitch moves at constant speed in semitones, as SWAM's slides do
+/// (`docs/swam-measurements.md`, "Shape").
+pub const GLIDE_EASE: f64 = 0.15;
+
+/// Peak speed of a finger move over its mean speed.
+pub const GLIDE_PEAK_SPEED: f64 = 1.0 / (1.0 - GLIDE_EASE);
+
+/// Progress 0..1 of a finger move (in semitones) at fraction `s` of its `travel_s`: constant
+/// speed with eased ends ([`GLIDE_EASE`]), so speed is continuous and the middle is linear.
+/// Every core follows this path.
+#[inline]
+pub fn glide_progress(s: f64) -> f64 {
+    let s = s.clamp(0.0, 1.0);
+    let r = GLIDE_EASE;
+    let v = GLIDE_PEAK_SPEED;
+    if s < r {
+        v * s * s / (2.0 * r)
+    } else if s > 1.0 - r {
+        let u = 1.0 - s;
+        1.0 - v * u * u / (2.0 * r)
+    } else {
+        v * (s - 0.5 * r)
+    }
+}
+
+/// `travel_s` for a slide whose time, measured as SWAM's were (10 to 90 percent of the pitch
+/// change, divided by 0.8), is `slide_s`. On [`glide_progress`] that measure is
+/// `(1 - GLIDE_EASE) * travel_s`.
+#[inline]
+pub fn travel_for(slide_s: f32) -> f32 {
+    (slide_s as f64 / (1.0 - GLIDE_EASE)) as f32
 }
 
 /// Open-string frequencies, string 0 = E1 .. 3 = G2 (equal temperament, A4 = 440 Hz).

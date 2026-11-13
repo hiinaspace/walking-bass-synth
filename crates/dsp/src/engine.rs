@@ -1,7 +1,7 @@
 //! The engine the plugin and the render tool both run: interpreter -> four string cores ->
-//! body.
+//! body (+ the plucking finger's noise bursts) -> output trim and soft limiter.
 
-use crate::body::Body;
+use crate::body::{Body, Burst};
 use crate::gesture::{BridgeForce, CoreParam, Gesture, OPEN_HZ, STRINGS, StringCore, Tunable};
 use crate::interp::{InterpParams, Interpreter, MidiEvent, PedalMode};
 use crate::switch::Switch;
@@ -19,14 +19,10 @@ pub enum Param {
     Brightness,
     /// Pluck position, fraction of the current sounding length from the bridge.
     PluckPos,
-    /// Semitones.
-    LegatoMaxSemis,
-    /// Velocity 0..1.
-    LegatoVelMargin,
-    /// Velocity 0..1 at or above which a legato note is a hammer-on.
-    HammerVel,
-    /// Seconds.
-    SlideTimeMax,
+    /// MIDI velocity 0..127: the firmest second key that slides over a held one (SWAM: 51).
+    LegatoVel,
+    /// Scales every slide time (1 = SWAM's measured times).
+    SlideScale,
     /// 0..1: how much release velocity changes the lift time (0 = ignored, as SWAM).
     ReleaseVelDepth,
     /// Exponent.
@@ -47,16 +43,14 @@ pub enum Param {
 }
 
 impl Param {
-    pub const ALL: [Param; 17] = [
+    pub const ALL: [Param; 15] = [
         Param::GainDb,
         Param::BodyAmount,
         Param::Decay,
         Param::Brightness,
         Param::PluckPos,
-        Param::LegatoMaxSemis,
-        Param::LegatoVelMargin,
-        Param::HammerVel,
-        Param::SlideTimeMax,
+        Param::LegatoVel,
+        Param::SlideScale,
         Param::ReleaseVelDepth,
         Param::VelocityCurve,
         Param::PedalMode,
@@ -74,10 +68,8 @@ impl Param {
             Param::Decay => "decay",
             Param::Brightness => "brightness",
             Param::PluckPos => "pluck_pos",
-            Param::LegatoMaxSemis => "legato_max_semis",
-            Param::LegatoVelMargin => "legato_vel_margin",
-            Param::HammerVel => "hammer_vel",
-            Param::SlideTimeMax => "slide_time_max",
+            Param::LegatoVel => "legato_vel",
+            Param::SlideScale => "slide_scale",
             Param::ReleaseVelDepth => "release_vel_depth",
             Param::VelocityCurve => "velocity_curve",
             Param::PedalMode => "pedal_mode",
@@ -104,11 +96,12 @@ pub const DEFAULT_CORE: u32 = 0;
 const MAX_PENDING: usize = 1024;
 const SMOOTH_S: f64 = 0.02;
 const DC_HZ: f64 = 5.0;
-/// Fixed output level at 0 dB gain: puts a default-settings walking line near -17 LUFS
-/// integrated with its true peak under -1 dBFS (below the limiter knee).
-const OUTPUT_TRIM: f64 = 5.623_413_251_903_491; // +15.0 dB
+/// Fixed output level at 0 dB gain: the four recorded takes play within 1 dB of SWAM Double
+/// Bass's integrated loudness on either core (the FD core's own level is set in
+/// `fd::CORE_MATCH_GAIN`).
+const OUTPUT_TRIM: f64 = 5.040_806_191_026_695; // +14.05 dB
 /// Soft limiter: linear below the knee, asymptotic to 1.0 above it.
-const KNEE: f64 = 0.8;
+pub const KNEE: f64 = 0.8;
 /// Weight of the normal (into the top plate) bridge-force component in the scalar body
 /// input, which is `parallel + BODY_NORMAL_WEIGHT * normal` summed over the strings. The
 /// body takes one input until it models both directions.
@@ -129,6 +122,8 @@ pub struct Engine<C: StringCore + Tunable = Switch> {
     /// String `s` is prepared at `OPEN_HZ[s]`; gestures are routed by their string.
     cores: [C; STRINGS],
     body: Body,
+    /// One finger-noise burst per string, started by that string's plucks.
+    bursts: [Burst; STRINGS],
     sample_rate: f64,
     now: u64,
     next_due: Option<u64>,
@@ -161,6 +156,7 @@ impl<C: StringCore + Tunable> Engine<C> {
             interp: Interpreter::default(),
             cores,
             body: Body::default(),
+            bursts: [Burst::default(); STRINGS],
             sample_rate: 0.0,
             now: 0,
             next_due: None,
@@ -196,6 +192,9 @@ impl<C: StringCore + Tunable> Engine<C> {
             core.set_core_param(CoreParam::Brightness, DEFAULT_BRIGHTNESS_S);
         }
         self.body.prepare(sample_rate);
+        for (s, b) in self.bursts.iter_mut().enumerate() {
+            b.prepare(sample_rate, s);
+        }
         self.smooth_k = 1.0 - (-1.0 / (SMOOTH_S * sample_rate)).exp();
         self.dc_r = (-std::f64::consts::TAU * DC_HZ / sample_rate).exp();
         self.reset();
@@ -206,6 +205,7 @@ impl<C: StringCore + Tunable> Engine<C> {
         self.interp.reset();
         self.cores.iter_mut().for_each(|c| c.reset());
         self.body.reset();
+        self.bursts.iter_mut().for_each(Burst::reset);
         self.now = 0;
         self.next_due = None;
         self.n_pending = 0;
@@ -230,10 +230,15 @@ impl<C: StringCore + Tunable> Engine<C> {
     }
 
     /// Apply a gesture to its string now, bypassing the interpreter (tests, core A/B tools).
-    /// Gestures for strings that do not exist are ignored.
+    /// Gestures for strings that do not exist are ignored. A `Pluck` also starts that
+    /// string's finger-noise burst.
     pub fn apply_gesture(&mut self, g: &Gesture) {
-        if let Some(c) = self.cores.get_mut(g.string() as usize) {
+        let s = g.string() as usize;
+        if let Some(c) = self.cores.get_mut(s) {
             c.gesture(g);
+            if let Gesture::Pluck { force, .. } = *g {
+                self.bursts[s].start(force as f64);
+            }
         }
     }
 
@@ -295,13 +300,8 @@ impl<C: StringCore + Tunable> Engine<C> {
                 return;
             }
             Param::PluckPos => ip.pluck_pos = v as f32,
-            Param::LegatoMaxSemis => ip.legato_max_semis = v as f32,
-            Param::LegatoVelMargin => ip.legato_vel_margin = v as f32,
-            Param::HammerVel => ip.hammer_vel = v as f32,
-            Param::SlideTimeMax => {
-                ip.slide_max_s = v as f32;
-                ip.slide_min_s = ip.slide_min_s.min(ip.slide_max_s);
-            }
+            Param::LegatoVel => ip.legato_max_vel = v as f32,
+            Param::SlideScale => ip.slide_scale = v as f32,
             Param::ReleaseVelDepth => ip.release_vel_depth = v as f32,
             Param::VelocityCurve => ip.velocity_curve = v as f32,
             Param::PedalMode => ip.pedal_mode = PedalMode::from_index(v.round().max(0.0) as u32),
@@ -362,9 +362,13 @@ impl<C: StringCore + Tunable> Engine<C> {
             for c in self.cores.iter_mut() {
                 s += body_drive(c.tick());
             }
+            let mut noise = 0.0;
+            for b in self.bursts.iter_mut() {
+                noise += b.tick();
+            }
             self.body_amt += (self.body_target - self.body_amt) * self.smooth_k;
             self.body.set_amount(self.body_amt);
-            let b = self.body.tick(s);
+            let b = self.body.tick(s, noise);
             // DC blocker.
             let y = b - self.dc_x1 + self.dc_r * self.dc_y1;
             self.dc_x1 = b;
@@ -376,6 +380,7 @@ impl<C: StringCore + Tunable> Engine<C> {
                 self.resets += 1;
                 self.cores.iter_mut().for_each(|c| c.reset());
                 self.body.reset();
+                self.bursts.iter_mut().for_each(Burst::reset);
                 self.dc_x1 = 0.0;
                 self.dc_y1 = 0.0;
                 v = 0.0;

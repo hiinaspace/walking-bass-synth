@@ -14,8 +14,12 @@
 //! shorter sounding length. With the FD core selected, a finger landing beyond that hands the
 //! string to the waveguide (in tune), and the next pluck within range hands it back. The
 //! interpreter and the gesture stream do not change. Nothing allocates after `prepare`.
+//!
+//! **FD output match.** The FD model's bridge force goes through
+//! [`CoreMatch`](crate::fd::CoreMatch) here, so both models feed the body with the same
+//! long-term spectrum; the FD core alone stays the raw physical force.
 
-use crate::fd::{Fd, MAX_SEMIS as FD_MAX_SEMIS};
+use crate::fd::{CoreMatch, Fd, MAX_SEMIS as FD_MAX_SEMIS};
 use crate::gesture::{BridgeForce, CoreParam, FINGERS, FingerTarget, Gesture, StringCore, Tunable};
 use crate::waveguide::Waveguide;
 
@@ -32,6 +36,8 @@ const FD: usize = 1;
 pub struct Switch {
     wg: Waveguide,
     fd: Fd,
+    /// The FD model's output match ([`CoreMatch`]), reset with it.
+    fd_match: CoreMatch,
     fs: f64,
     /// The model the `core` parameter selects (0 = waveguide, 1 = finite difference).
     selected: u32,
@@ -64,6 +70,7 @@ impl Switch {
         Self {
             wg: Waveguide::new(),
             fd: Fd::new(),
+            fd_match: CoreMatch::default(),
             fs: 0.0,
             selected: 0,
             active: 0,
@@ -124,6 +131,17 @@ impl Switch {
 
     fn core_mut(&mut self, m: usize) -> &mut dyn StringCore {
         if m == FD { &mut self.fd } else { &mut self.wg }
+    }
+
+    /// One sample of model `m`; the FD model's bridge force goes through its output match.
+    fn tick_model(&mut self, m: usize) -> BridgeForce {
+        if m == FD {
+            let mut f = self.fd.tick();
+            f.parallel = self.fd_match.tick(f.parallel);
+            f
+        } else {
+            self.wg.tick()
+        }
     }
 
     /// Highest stopped pitch among the fingers in contact (0 = open).
@@ -236,6 +254,9 @@ impl Switch {
         } else {
             let c = self.core_mut(to);
             c.reset();
+            if to == FD {
+                self.fd_match.reset();
+            }
             self.replay(to, skip, false);
             self.pos[to] = self.fade_n;
         }
@@ -271,12 +292,14 @@ impl StringCore for Switch {
         self.fade_n = ((XFADE_S * sample_rate).round() as u32).max(1);
         self.wg.prepare(sample_rate, open_hz);
         self.fd.prepare(sample_rate, open_hz);
+        self.fd_match.prepare(sample_rate);
         self.reset();
     }
 
     fn reset(&mut self) {
         self.wg.reset();
         self.fd.reset();
+        self.fd_match.reset();
         self.out_of_range = false;
         self.active = self.want();
         self.pos = [0; 2];
@@ -325,7 +348,7 @@ impl StringCore for Switch {
         if self.pos[a] < self.fade_n {
             self.pos[a] += 1;
         }
-        let mut out = self.core_mut(a).tick();
+        let mut out = self.tick_model(a);
         if self.pos[a] < self.fade_n {
             let g = self.gain(a);
             out.parallel *= g;
@@ -338,9 +361,10 @@ impl StringCore for Switch {
                 self.core_mut(o).reset();
                 if o == FD {
                     self.fd_stale = false;
+                    self.fd_match.reset();
                 }
             } else {
-                let old = self.core_mut(o).tick();
+                let old = self.tick_model(o);
                 let g = self.gain(o);
                 out.parallel += g * old.parallel;
                 out.normal += g * old.normal;

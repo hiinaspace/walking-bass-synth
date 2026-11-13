@@ -5,10 +5,11 @@ A monophonic plucked double-bass physical model, played from a MIDI keyboard's l
 ## Signal path
 
 ```
-MIDI events ──> Interpreter ──> Gestures ──> StringCore x4 ──> bridge forces ──> Body ──> audio
- (note on/off,   (what a bass     (what the     (physics, one       (summed)       (resonator
-  velocities,     player would     two hands     core per string)                    bank)
-  CC64, CC11)     do)              are doing)
+MIDI events ──> Interpreter ──> Gestures ──> StringCore x4 ──> bridge forces ──> Body ──> trim ──> audio
+ (note on/off,   (what a bass     (what the     (physics, one       (summed)       (fitted     + soft
+  velocities,     player would     two hands     core per string)                    bank, plus  limiter
+  CC64, CC11)     do)              are doing)                                        finger
+                                                                                     noise)
 ```
 
 The split that matters is between the **interpreter** and the **string cores**. The interpreter knows about keys, overlaps, velocities and which string a note goes on. A string core knows about one string, the left-hand fingers touching it and a plucking finger. They meet at the `Gesture` type and nothing else crosses. Every string core (the placeholder waveguide now, the finite-difference string later) implements the same trait, so cores can be swapped and A/B'd without touching the interpreter or the plugin.
@@ -34,7 +35,9 @@ pub enum FingerTarget { Released, Contact { semis: f32, pressure: f32 } }
 pub enum Gesture {
     /// Left hand, one persistent finger slot. Contact on a released slot = the finger lands
     /// (impulse != 0 makes it a hammer-on). Contact on a slot already in contact = it moves
-    /// there over travel_s while pressed (a slide; 0 = as fast as the core allows).
+    /// there over travel_s while pressed (a slide along glide_progress: constant speed in
+    /// semitones with eased ends; 0 = as fast as the core allows); a new target during a
+    /// move starts from where the finger is.
     /// Released = the finger leaves over pressure_s; impulse != 0 makes it a pull-off pluck.
     /// Releasing does NOT damp. semis = fully-stopped pitch above the open string. The
     /// sounding length is set by the contact nearest the bridge (highest semis); open string
@@ -44,7 +47,8 @@ pub enum Gesture {
     Finger { string: u8, finger: u8, target: FingerTarget, travel_s: f32, pressure_s: f32, impulse: [f32; 2] },
     /// Left hand relaxes onto the string: the explicit end-of-note damping. amount 0 = none
     /// (also cancels a damping in progress: the pedal catching a note), 1 = the calibrated
-    /// note-off rate, reached over time_s.
+    /// note-off rate, reached over time_s. Amounts above 1 damp faster in proportion, up to
+    /// MAX_DAMP_AMOUNT (4).
     Damp { string: u8, amount: f32, time_s: f32 },
     /// Right hand. force 0..1 (maps to newtons inside the core). pos = pluck point as a
     /// fraction of the CURRENT sounding length from the bridge. angle 0 = parallel to the
@@ -66,7 +70,9 @@ pub trait StringCore {
 }
 ```
 
-Hammer-on, pull-off, slide and a fresh placement are different gestures: a hammer-on is a second slot landing above a held contact with an impulse; a pull-off is that slot releasing with an impulse while the lower contact is still down, so the lower contact sounds again; a slide is the same slot travelling; a fresh placement for a pluck lands with no impulse. Ending a note is a separate `Damp`, so lifting a finger (a pull-off) never damps by itself.
+Hammer-on, pull-off, slide and a fresh placement are different gestures: a hammer-on is a second slot landing above a held contact with an impulse; a pull-off is that slot releasing with an impulse while the lower contact is still down, so the lower contact sounds again; a slide is the same slot travelling; a fresh placement for a pluck lands with no impulse. Ending a note is a separate `Damp`, so lifting a finger (a pull-off) never damps by itself. The interpreter currently sends no impulses: every legato move is a slide, as SWAM's are (a fast one is a jump); the impulse paths stay in the contract and the cores.
+
+Slide path (`gesture::glide_progress`, shared by both cores): the pitch moves at constant speed in semitones, with the first and last `GLIDE_EASE` (15 %) of `travel_s` speeding up and slowing down, so the 10-to-90 % time divided by 0.8 (how SWAM's slides were measured) is 0.85 `travel_s`. The interpreter turns a measured slide time into `travel_s` with `gesture::travel_for`.
 
 Core knobs (decay, brightness) are a separate trait, `Tunable` with `CoreParam`, so the contract carries none of them.
 
@@ -76,7 +82,7 @@ String numbering: 0 = E1 (41.20 Hz), 1 = A1, 2 = D2, 3 = G2 (`OPEN_HZ`, `OPEN_NO
 
 ### How the placeholder waveguide realises it
 
-One polarisation: `normal` is always 0. It keeps the finger slots and tunes to the contact nearest the bridge. A landing with an impulse that becomes the sounding contact adds a small hammer pulse; a pull-off impulse is ignored, so a pull-off makes no thump and the loop keeps ringing at the lower pitch. `Damp` ramps in the calibrated note-off damping (about 3 dB in the first 50 ms, then roughly 70 dB/s on A1 and 100 dB/s on D2, growing with f0); `Damp { amount: 0 }` cancels it. `load_s` is ignored.
+One polarisation: `normal` is always 0. It keeps the finger slots and tunes to the contact nearest the bridge. A landing with an impulse that becomes the sounding contact adds a small hammer pulse; a pull-off impulse is ignored, so a pull-off makes no thump and the loop keeps ringing at the lower pitch. `Damp` ramps in the calibrated note-off damping (about 3 dB in the first 50 ms, then roughly 70 dB/s on A1 and 100 dB/s on D2, growing with f0), times `amount` (clamped to 0..`MAX_DAMP_AMOUNT`); `Damp { amount: 0 }` cancels it. Slides follow `glide_progress` in log frequency, at any level the loop is still running (it used to retune at once below an envelope of 1e-3, a pitch step where SWAM slides a decayed note); only a stopped, silent loop retunes at once. `load_s` is ignored. **Pluck onset:** the string's output (not the loop) fades in over `PLUCK_RISE_S` (4 ms, raised cosine; a pluck on a ringing string first ramps the old output down over the pluck delay), because SWAM's string sound starts that much softer (`docs/swam-body-fit.md`, attack). With it the takes' rise time (10 to 90 % of the first 80 ms envelope) is 16.1 ms against SWAM's 16.3 (3.3 ms before).
 
 ### The finite-difference string (`dsp::fd`, engine parameter `core = 1`)
 
@@ -92,7 +98,7 @@ Every grid point stores its own `cmx`/`idn` coefficients, so contact stiffness `
 **Fingers.** Each finger is a raised-cosine bump of K = 1e7 N/m² and R = 1000 N s/m² × (L − x)/L, 4.5 cells wide, applied implicitly. R scales with the sounding length beyond the finger: a constant R took so much energy from short, high notes that the G string at 24 semitones decayed at 81 dB/s with no extra damping (34 dB/s with the scaling). The bump and the nut-side strip use short Taylor series for cos and sin. There are two finger slots plus two shadow contacts, so a releasing finger keeps its contact while its slot lands somewhere else. Behind the stopping finger (nut side) a damping strip, R = 5 N s/m², follows the finger smoothly. It holds the dead segment still, as the hand does.
 - A landing ramps K in over 1.5 ms.
 - A release ramps K out over `pressure_s` (at least 1 ms).
-- A slide moves the bump along a smoothstep path. Its duration is at least 1.5 Δx / 10 m/s.
+- A slide moves the bump along `glide_progress` (constant speed, eased ends). Its duration is at least `GLIDE_PEAK_SPEED` (1/0.85) × Δx / 10 m/s, so the peak finger speed stays at or under 10 m/s.
 - Pressure scales K. Below 0.5 the note is a ghost: it gets a heavy uniform damping, 600 to 1200 dB/s.
 - A hammer-on impulse is a 1 ms force pulse, 0.01 N s per unit, just on the bridge side of the landing finger. A pull-off impulse is a pulse at the releasing finger over `max(pressure_s, 1 ms)`.
 
@@ -102,9 +108,13 @@ Every grid point stores its own `cmx`/`idn` coefficients, so contact stiffness `
 - sigma0 and sigma1 are set from a two-point T60 fit: per string, T60 at the fundamental (5.3/4.0/4.55/3.9 s, E..G) and 1.0 s at 2 kHz. The `decay` and `brightness` knobs scale the two T60s relative to their defaults, 3.5 s and 0.35 s.
 - The faster decay of stopped notes is passive damping, not a contact loss (the cheap option). It is an extra uniform sigma0 while a finger stops the string, taken from `STOP_EXTRA_DB_S[string][semitone]` and interpolated in pitch. That table comes from `examples/fd_decay_sweep.rs decay`, which plays every string at every semitone 0..25 through the engine and fits a smooth target through SWAM's v80 level drop (0.1 to 0.9 s), extended above G3. Its residual at 48 kHz is 0.0 dB/s.
 - The uniform sigma0 (open losses + stop table + `Damp` + ghost + mute) moves through a 2 ms smoother, and a change of it rebuilds every point's coefficients. That rebuild runs every 16 samples (and once more when the smoother settles), not every sample. The energy balance uses the sigma0 actually applied.
-- `Damp` adds a uniform sigma0 of 56 dB/s × (f0 / 55 Hz)^1.95 (at most 300), ramped over `time_s` and smoothed over 2 ms. `Mute` adds 3000 dB/s.
+- `Damp` adds a uniform sigma0 of 56 dB/s × (f0 / 55 Hz)^1.95 (at most 300), times `amount` (at most `MAX_DAMP_AMOUNT`), ramped over `time_s` and smoothed over 2 ms. `Mute` adds 3000 dB/s.
 
-**Pluck.** The force rises as a raised cosine over `load_s` (at least 0.5 ms) to `force` × 8 N, then releases over 1 ms. It acts at `pos` of the current sounding length from the bridge. Its width is 2 cm, narrowed so it stays inside the sounding segment. `angle` is ignored. The output is the bridge force, including the stiffness term: `(T u_{N-1} − EI δxx u_{N-1}) / h`. It is scaled by 0.0102. The pluck force is also scaled by `PLUCK_GAIN_DB[string][semitone]` (−0.3 to +11.8 dB), so a velocity-80 pluck has the waveguide's RMS over its first 300 ms anywhere on the neck. The table comes from `examples/fd_decay_sweep.rs level`; its residual is 0.0 dB at 48 kHz, and the swept gap is at most 0.07 dB at 44.1 kHz and 0.57 dB at 96 kHz (ignored test `pluck_level_sweep_other_rates`). A window that skipped the attack (50 to 350 ms) needed up to +19 dB on the G string and drove those attacks into the output limiter. Hammer-on and pull-off impulses are not scaled. `walk_blues_F_120` renders at −21.30 LUFS against the waveguide's −21.91.
+**Pluck.** The force rises as a raised cosine over `load_s` (at least 0.5 ms; the interpreter sends 3 ms) to `force` × 8 N, then releases over `PLUCK_RELEASE_S` (0.3 ms; it was 1 ms, which left the bare FD string 32 dB below the waveguide at 2 kHz). It acts at `pos` of the current sounding length from the bridge. Its width is 2 cm, narrowed so it stays inside the sounding segment. `angle` is ignored. The output is the bridge force, including the stiffness term: `(T u_{N-1} − EI δxx u_{N-1}) / h`. It is scaled by 0.0102.
+
+**Output match.** The scheme still loses far more above 500 Hz than the waveguide does (with the 0.3 ms release, −8 to −19 dB from 500 Hz to 2 kHz), and the body bank was fitted on the waveguide. So `Switch` runs the FD model's bridge force through `fd::CoreMatch`: three first-order shelves (zeros 194, 194 and 4879 Hz, poles 1299 Hz ×3, bilinear and prewarped, so +12 dB/octave from 194 Hz to 1.3 kHz, flattening above 4.9 kHz), then `CORE_MATCH_GAIN`. It was least-squares fitted so the bare FD string's third-octave long-term spectrum on the four takes matches the bare waveguide's (1.9 dB rms, 30 Hz to 8.5 kHz, worst +6.6 dB in the 4 kHz third). The FD core alone (`Fd::tick`, and every test in `tests/fd.rs` that drives it directly) stays the raw force.
+
+**Level.** The pluck force is also scaled by `PLUCK_GAIN_DB[string][semitone]` (−2.8 to +2.3 dB). The rule: a velocity-80 pluck has the waveguide's RMS over its first 300 ms, unless that would put its peak (first 150 ms) more than 1 dB above the waveguide's; then the whole table sits 0.4 dB lower so the four takes match SWAM's loudness. High FD notes decay faster than the waveguide's (as SWAM's do), so an RMS match alone put their attacks up to 7 dB over the waveguide's and into the limiter; with the cap, notes from about written 74 up are 2 to 8 dB quieter in RMS than on the waveguide. The table comes from `examples/fd_decay_sweep.rs level`; its residual against the rule is under 0.1 dB at 48 kHz (`pluck_level_matches_the_waveguide`), and at most 0.17 dB at 44.1 kHz and 0.41 dB at 96 kHz (ignored test `pluck_level_sweep_other_rates`). Hammer-on and pull-off impulses are not scaled.
 
 **Energy.** With H = kinetic + tension + stiffness − σ1 correction + ¼h ΣK(u⁺² + u²), the scheme satisfies the following exactly at every step:
 
@@ -132,7 +142,8 @@ The waveguide on the same run: 1.6 % and 3.1 % mean. The load average was about 
 
 **Limits and deferred items.**
 - **The stop and level tables were fitted at 48 kHz.** At 96 kHz stopped notes decay up to about 6 dB/s faster (G string near 24 semitones); at 44.1 kHz within 1 dB/s.
-- **High notes have a sharper attack than the waveguide.** At the same 300 ms RMS, FD notes at written 72 to 80 peak 7 to 11 dB higher, and their RMS falls 7 to 16 dB from the first 50 ms to 50 to 350 ms (the waveguide's about 3 dB). Nothing clips (peaks reach −1.2 dBFS at velocity 90). Whether it sounds right is the owner's call.
+- **High notes have a sharper attack than the waveguide.** Their RMS falls faster after the attack. The level rule caps their peaks at 1 dB over the waveguide's, so they are quieter overall instead (above). Whether that sounds right is the owner's call.
+- **The FD core's crest factor is higher than SWAM's.** On the takes it is 2.0 to 3.3 dB over SWAM's on three of four, and hard notes on keys 52/53 with an earlier note still ringing pass the limiter knee by up to 1.2 dB (take a: 419 samples over the knee, in two places; take b: 43). Single velocity-127 notes peak at −3.1 dBFS at most.
 - **Fast slides at 96 kHz are near the click limit.** The HF (above 6 kHz) 2 ms RMS of a 0.5 to 12 semitone slide in 0.15 s is −60.8 dB against the signal, as it was with constant finger R.
 - **The calibration and stop table assume the default `decay`/`brightness`.** Other settings scale the open-string losses, so their pitch and stopped-decay errors are unmeasured.
 - **A finger landing on a displaced string stores the bump's spring energy at once.** A real finger meets the string where it is. In the random-landing test, the fingers added about 0.3 × the energy the plucks put in. A landing whose spring rest position starts at the string's current displacement is deferred.
@@ -150,37 +161,60 @@ It is causal and adds no latency: overlap is already known when a note-on arrive
 
 ### String choice
 
-All of it lives in the interpreter; the cores only ever see their own string.
+All of it lives in the interpreter; the cores only ever see their own string. It follows SWAM Double Bass, measured from outside (`docs/swam-measurements.md`, sections 1 to 6 and "Proposed interpreter rule"); the rule there is `tools/swam/heldout/rule.py`.
 
-- A plucked note goes on the highest string whose open note is at or below it (the lowest position, `pluck_string`): E1-G#1 on E, A1-C#2 on A, D2-F#2 on D, G2 and up on G. Notes below E1 play the open E string.
-- A legato note stays on the string that is sounding whenever its pitch is reachable there: at or above the open note and at most `LEGATO_REACH_SEMIS` (24) above it. Otherwise it is plucked on its own string, as if it were not legato.
-- When a plucked note lands on another string, the previous string gets `Damp` at the note-off rate, also with the pedal down (SWAM replaces the old note under a held pedal).
+- A plucked note goes on its home string (`pluck_string`): the highest string on which it is at least `HOME_MIN_SEMIS` (5) above the open note, else E. In written pitch: 40-49 on E, 50-54 on A, 55-59 on D, 60 and up on G. Keys below E1 (written 40 at the default transpose) are ignored, as in SWAM, which is silent there: no sound, and they do not count as held (they used to play the open E string, a wrong pitch).
+- Each string has a slide window (`SLIDE_WINDOW_SEMIS`, semitones above the open string): E 0..11, A 4..11, D 4..11, G 4..23. In written pitch: E 40-51, A 49-56, D 54-61, G 59-78. A second key over a held one can slide only inside the window of the string the held note is on, and the slid note stays on that string. So the decision and the fingering agree.
+- When a plucked note lands on another string, the previous string gets `Damp { amount: string_change_damp, time_s: string_change_s }` (default 1 and 30 ms: the note-off rate), also with the pedal down. Measured against SWAM (held note level 200 ms after the second key, synth waveguide / FD / SWAM's slowest cells): E -13 / -13.5 / -8.6 dB, A -21 / -27 / -14, D -29 / -42 / -17, G -52 / -60 / -30. So both cores already stop the old string at least as fast as SWAM, and the default stays at 1; amounts up to 4 are allowed.
+- Double stops (`layer_double_stops`, default on; `layers`): when the held key is still down and the new note is plucked on another string at a 4th, 5th, minor 7th or octave (`LAYER_INTERVALS`: 5, 7, 10, 12 semitones either way), 11 below (`LAYER_INTERVALS_DOWN`), or 14 semitones or more apart (`LAYER_WIDE_SEMIS`), the held string is not damped: it rings with its natural decay until its own key goes up, then gets the note-off damping. If the upper key goes up first, its string is damped and the line is back on the held string (no slide back, no new pluck). This is SWAM's "L" against "R": in 75 random pairs the old string's level 150 ms after the second key (relative to just before) was -3 to -6 dB at those intervals, at every second velocity, and -8 to -24 dB at 2, 3, 4, 6, 8, 9, 11 up and 13 (`grid_ls_adv` shows the same split at held 50, 52, 55). The interval rule is my fit to those pairs; 2 of the 75 disagree with it (-11 ringing once at velocity 56, +5 damped once at 117). With `layer_double_stops` off every string change damps.
 - Ownership: every finger contact is owned by the key that put it there. A key only moves or lifts its own fingers on its own string, so releasing one key can never silence or retarget another string.
 
 ### Rules
 
-Constants are parameters, not literals.
+Constants are `InterpParams` fields or named constants in `interp.rs`, not literals. Velocities in the rule are MIDI units: vs = round(velocity × 127), at least 1.
+
+A second key "over a held one" means: a key is held whose note is sounding (or can come back), or the last key went up at most `legato_grace_s` (6 ms) before. Then:
+
+| Second key | What happens |
+|---|---|
+| Held note younger than `near_simult_s` (40 ms) | A new pluck on the home string |
+| Inside the held string's window, vs <= `legato_max_vel` (51), \|interval\| < `WIDE_SEMIS` (5), or vs <= `wide_slide_max_vel` (24) | Slide: the sounding finger travels to the new stop, no pluck, over `travel_for(T)` with T from the slide-time law below |
+| Inside the window, \|interval\| >= 5, vs 25..51 | Jump: the same slide over `JUMP_S` (45 ms) |
+| Inside the window, vs > 51 | A new pluck on the home string |
+| Outside the window, vs <= 51 | A new note on its home string: a pluck at its own velocity, fully stopped (never a ghost note) |
+| Outside the window, vs > 51 | A new pluck on the home string |
+| Either of the two above, on another string at a double-stop interval, the held key still down | The same pluck, and the held string rings on (double stops, above) |
+| The same pitch again | A new pluck |
+| Force-legato pedal down | Slide inside the window whatever the velocity (no jumps); outside it, a new note |
+
+Slide-time law (`slide_time`): T = max(T2(vs) × G(\|interval\|) × (0.93 going down) × `slide_scale`, 45 ms). T2 is SWAM's time at an interval of 2 (`SLIDE_T2`: 534, 347, 228, 113, 72, 47 ms at vs 1, 5, 10, 20, 30, 45), interpolated in log velocity and flat outside. G (`SLIDE_INTERVAL_FACTOR`) is 0.66, 1.0, 1.22, 1.40, 1.55, 1.60, 1.67, 1.76 for 1..8 semitones, then +0.05 per semitone.
 
 | Situation | Gestures |
 |---|---|
-| Note on, nothing held | On the note's string: previous string `Damp` (if it was still sounding); a `Damp { amount: 0 }` if this string was damped; a finger lands with no impulse (none for an open string; other fingers on the string leave); `pluck_delay_s` later `Pluck { force = velocity^velocity_curve }` |
-| Note on while another is held, interval <= `legato_max_semis`, velocity below the sounding pluck's by `legato_vel_margin`, reachable on the sounding string | No pluck. Velocity >= `hammer_vel`, going up: hammer-on (a second finger lands above with `HAMMER_IMPULSE`). Going down: pull-off (a finger lands silently at the lower stop, then the sounding finger releases with `PULL_OFF_IMPULSE`). Velocity below `hammer_vel`: slide (the sounding finger travels over `slide_min_s`..`slide_max_s`) |
-| Note on while another is held, otherwise | As with nothing held (pluck, on the note's own string) |
-| Note off of the sounding key, another key still held | Back to the most recent held key on the sounding string: pull-off going down, hammer-on going up. If that pitch is not reachable there: a left-hand tap (finger lands with `HAMMER_IMPULSE`, no pluck) on its own string, and the released note's string gets `Damp` |
+| Note on, plucked | On the home string: previous string `Damp` (string change, above); a `Damp { amount: 0 }` if this string was damped; a finger lands with no impulse (none for an open string; other fingers on the string leave); `pluck_delay_s` later `Pluck { force = velocity^velocity_curve }` |
+| Note on, slide or jump | One `Finger` move of the sounding finger on the held note's string (fingers it would cross leave); after a key-up inside the grace, a `Damp { amount: 0, time_s: CATCH_S }` first |
+| Note off of the sounding key, the key now on top still held and inside the sounding string's window | The finger slides back over the return time (`return_time`, linear in release velocity: from above 0.5, 0.112, 0.046, 0.115 s and from below 0.5, 0.116, 0.013, 0.012 s at release velocity 1, 20, 64, 127; the pedal does not change it). A short second note returns from wherever its slide had got to |
+| Note off of the sounding key, the key now on top still ringing on its own string (a double stop) | `Damp { amount: 1 }` at the note-off time on the released note's string; the line is back on the held string |
+| Note off of the sounding key, the key now on top not reachable on the sounding string | Nothing: the released note rings on (SWAM, `grid_ls_rel` +7). The keys still held are silent; a note over them is decided as with nothing held, and the last key-up damps the sounding string |
+| Note off of a double stop's lower key (its string still ringing with its note) | `Damp { amount: 1 }` at the note-off time on that string, also with the pedal down (the pedal sustains the line's last note only) |
 | Note off of a key that is not sounding | Its finger leaves if it is still down behind the sounding one (silent) |
 | Note off, nothing held | `Damp { amount: 1, time_s: lift_s }`; release velocity changes the time only if `release_vel_depth` > 0 (default 0) |
 | Note off, nothing held, pedal down (let ring) | nothing: the note rings with its natural decay |
 | CC64 down (>= 64) while a released note is being damped, nothing held (let ring) | `Damp { amount: 0, time_s: CATCH_S }`: the damping stops, the note rings on |
 | CC64 up, nothing held, a note was let ring | `Damp { amount: 1, time_s: lift_s }` |
-| CC64 in the other modes | off: ignored; force legato: while down, every note over a held key is legato (if reachable) |
+| CC64 in the other modes | off: ignored; force legato: as in the table above |
 | CC11 | Scales pluck force of following notes by `1 - cc11_depth (1 - cc11)`; `cc11_depth` defaults to 0 |
 | CC120 / CC123 | `Mute` every string and clear everything / `Damp` every string and cancel any pending pluck |
 
-A plucked note below `ghost_vel` is a ghost note: its finger lands with pressure < 0.5 (also on an open string) and the core's ghost damping applies.
+A plucked note below `ghost_vel` is a ghost note: its finger lands with pressure < 0.5 (also on an open string) and the core's ghost damping applies. A soft new note over a held key (outside the window) is not a ghost note. `ghost_vel` now defaults to 0 (no ghost notes), because SWAM has none: its velocity 1 to 9 notes ring with the normal decay and slide like any other held note (held-out set: a velocity-1 note at -57 dBFS 0.27 s after its key, a velocity-9 note at -69 dBFS after 1.2 s). On the 159-case held-out check this default moved agreement with SWAM from 84.9 to 88.1 % (waveguide) and 85.5 to 88.7 % (FD). The old default was 0.12; the plugin control (`ghost`) is unchanged. With the repo's guided tracker (`tools/swam/heldout/score.observe`) on the r3 held-out set plus `grid_ls_val_{age,age2,gap,vel,wide}` (619 decisions), agreement is 80.9 % strict and 84.8 % lenient on the waveguide core, and 83.5 / 87.4 % on the FD core once its pluck brightness gate is lowered from -40 to -70 dB (FD attacks measure -58 to -64 dB high-band level against SWAM's -25 to -40, with 18 to 94 dB bursts, so the -40 gate tuned on SWAM reads every FD pluck as an abrupt switch). Slide time where both slide: median error 10 %, p90 46 %, 71 to 74 % within 25 %. The largest remaining group is the +2 vs 40 G-string jump in `val_age`: SWAM reads 27 to 34 ms, the rule's 45 ms floor reads 53 to 56 ms.
 
-`pedal_mode` defaults to **let ring**, measured from SWAM Double Bass, the owner's reference (`docs/swam-measurements.md`, "Sustain pedal"): pedal down at note-off keeps the note ringing; pressed after note-off (SWAM was measured 30 ms after) it catches what is left of the damped note; pedal up with no key held starts the damping; new notes under a held pedal pluck normally and replace the old one. An earlier default of off assumed the pedal had to stay free for a layered piano; the owner's reference says otherwise. Off and force legato stay as options.
+Where this differs from SWAM, knowingly: three keys held at once, the 25 to 60 ms near-simultaneous range and the larger key-up gap a young held note tolerates in SWAM are not modelled (not measured or no rule found). SWAM's upward return at release velocity 64 and above gains about 1 to 2 dB; this synth's loses about 2 dB.
 
-Defaults that follow SWAM's measurements: release velocity and CC11 have no effect (`release_vel_depth = 0`, `cc11_depth = 0`); `velocity_curve = 1.7`, about 27 dB from velocity 20 to 127 with little brightness change; note-off damping about 3 dB in the first 50 ms, then roughly 70 dB/s on A1 and 100 dB/s on D2 (the core's damping grows with f0).
+Parameters (engine `Param`, `render --set` name, plugin id): `LegatoVel` / `legato_vel` / `legvel` (0..127, default 51) and `SlideScale` / `slide_scale` / `slidescale` (0.25..4 in the plugin, default 1). The old `legato_max_semis`, `legato_vel_margin`, `hammer_vel` and `slide_time_max` (plugin ids `legmax`, `legmarg`, `hammer`, `slidemax`) are gone: the window, the absolute velocity line and the time law replace them. The other thresholds (`wide_slide_max_vel`, `legato_grace_s`, `near_simult_s`, `string_change_damp`, `string_change_s`, `layer_double_stops`) are `InterpParams` fields without a plugin control.
+
+`pedal_mode` defaults to **let ring**, measured from SWAM Double Bass, the owner's reference (`docs/swam-measurements.md`, "Sustain pedal"): pedal down at note-off keeps the note ringing; pressed after note-off (SWAM was measured 30 ms after) it catches what is left of the damped note; pedal up with no key held starts the damping; new notes under a held pedal pluck normally and replace the old one. The pedal never changes a slide decision or the legato grace. An earlier default of off assumed the pedal had to stay free for a layered piano; the owner's reference says otherwise. Off and force legato stay as options.
+
+Defaults that follow SWAM's measurements: release velocity and CC11 have no effect on plucks and damping (`release_vel_depth = 0`, `cc11_depth = 0`; release velocity does set the return time); `velocity_curve = 1.7`, about 27 dB from velocity 20 to 127 with little brightness change; note-off damping about 3 dB in the first 50 ms, then roughly 70 dB/s on A1 and 100 dB/s on D2 (the core's damping grows with f0).
 
 ### Scheduling
 
@@ -192,11 +226,18 @@ Any randomness must be seeded and deterministic so renders are reproducible.
 
 ## Body (`dsp::body`)
 
-Round 1: a handful of fixed resonators (air mode near 65 Hz, top mode near 115 Hz, a few broad ones above) so the bare string does not sound like a guitar, followed by an output tilt (two one-pole lowpasses, 150 and 300 Hz). The tilt is a rough match to SWAM's long-term spectrum on the owner's own playing (`corpus/takes/`): with it the octave bands from 45 Hz to 2 kHz are within about 3 dB of SWAM; without it the synth was 14, 23 and 36 dB brighter at 500 Hz, 1 kHz and 2 kHz. Known gaps: above 2.8 kHz the synth is now darker than SWAM, and below 45 Hz it has 13 to 22 dB more energy. The body amount defaults to 1 (the tilt only applies to the body path). Round 5 replaces the coefficients with a fitted bank. Use a resonator form that stays accurate at 40–100 Hz in floating point (state-variable/TPT or coupled form in `f64`), not direct-form biquads in `f32`.
+The body is a fixed bank of 28 parallel resonators fitted from outside to SWAM Double Bass (`docs/swam-body-fit.md`). It replaces round 1's hand-placed modes and the provisional two-pole output tilt; there is no direct path and no tilt.
+
+- **Form.** Each mode is a TPT (trapezoidal) state-variable bandpass in `f64`, unity peak gain, k = 1/Q, with a signed gain. Modes at or above 0.45 fs get gain 0, so the bank is the same filter at 44.1, 48 and 96 kHz up to that limit. The sum is normalised to unit mean power gain over 40 Hz to 2 kHz (log-spaced grid) at the running rate, so the body amount fades between equal-loudness wet and the bare string. Body amount 0 is the bare string exactly.
+- **Table.** `MODES` in `body.rs` is generated from `tools/bodyfit/out/body_modes.json` by `uv run --project tools/bodyfit python -m bodyfit.emit` (`--check` says whether it is up to date). The test `body_matches_fitted_json` parses the JSON, checks the table against it, and checks the running filter's impulse response at 48 kHz against the response the JSON records (`check_48k`, 31.5 Hz to 5 kHz in sixth octaves) within 0.5 dB.
+- **Fit.** The 24 modes fitted from SWAM's probe notes (`body_modes_probe.json`) left the takes 4 to 5.6 dB too bright from 1.26 to 2 kHz and 15 to 30 dB short below 45 Hz. SWAM's energy there is a broadband floor down to about 8 Hz, not string harmonics; the held-out SWAM renders (`cache/refs/swam`) show the same two errors. `fit.py --correct takes_correction.json --extend 4` keeps the probe bank's 24 modes under one common gain and fits four more (24.5 Hz Q 1.5, 55.8 Hz, 1.42 kHz and 5.3 kHz) to the probe target corrected by the takes' measured error. On the takes the third-octave LTAS difference against SWAM (25 Hz to 10 kHz) is 1.9 dB rms on the waveguide and 1.8 dB on FD, from 26.0 and 35.2 dB with the previous build; on the held-out renders, 3.0 and 2.8 dB (25.3 before).
+- **Tests.** Unity mean gain on a sweep; the 71 Hz rise, 170 Hz peak and 270 Hz dip; the JSON match; decaying impulse response at all three rates; body amount 0 is the bare string.
+
+**Attack (finger noise).** Each string has a `Burst`, started by its plucks: seeded noise (splitmix seed per string, xorshift64*), band-limited by one-pole high-pass 4 kHz and low-pass 16 kHz, normalised to unit RMS. Its envelope rises linearly over 0.5 ms and decays exponentially with τ = 4 ms, ending after 24.5 ms. Its peak is 0.0038 × force^1.7, measured on SWAM: the burst grows faster than the string with velocity and does not depend on pitch. It is added after the bank (SWAM's burst is not body-filtered), inside the body amount, so body amount 0 has no burst. It is the same on both cores. Nothing allocates; the summation order is fixed, so output is bit-identical across block partitions and after `reset` (`attack_burst_is_present_and_deterministic`). On the takes the 4-8 kHz burst at the onset, relative to the 100-150 ms ring, is −47.9 dB (waveguide) and −49.3 dB (FD) against SWAM's −51 to −52 (−78 and −116 dB before). The pluck loading time stays the interpreter's 3 ms; the waveguide's onset fades in over 4 ms (above).
 
 ## Output level
 
-At 0 dB output gain the engine applies a fixed trim (+15 dB), set so that excerpts of the owner's playing come out within about 1 dB of SWAM's loudness at its default level (-18 to -24 LUFS integrated, depending on the excerpt), peaking between -2 and -5 dBFS. The soft limiter's knee is at 0.8 (-1.9 dBFS); the hardest notes reach its shoulder.
+At 0 dB output gain the engine applies a fixed trim, +14.05 dB, then the soft limiter (knee 0.8, −1.94 dBFS). The trim puts the four recorded takes (`corpus/takes/`) within 1 dB of SWAM's integrated loudness on both cores: waveguide −0.3, −0.5, −0.1, −0.3 dB; FD +0.4, +0.7, −0.4, −0.7 dB (the FD core's own level is `fd::CORE_MATCH_GAIN` and `PLUCK_GAIN_DB`). The held-out renders come out within −0.4 to +0.9 dB. On the waveguide no take reaches the knee (peaks −2.2 to −5.3 dBFS) and no velocity-127 note does, alone or in a hard chromatic line (`hard_notes_stay_under_the_limiter_knee_on_both_cores`: −2.8 and −2.3 dBFS). On FD single velocity-127 notes peak at −3.1 dBFS at most, but see the FD limits above for overlapping hard notes. The crest factor is still higher than SWAM's: waveguide 14.9, 14.9, 18.5, 15.4 dB against 12.5, 12.3, 15.9, 15.7. The takes' peaks come from keys 52 and 53 about 31 ms after the pluck; their second harmonic sits on the body's 167 Hz mode, and the waveform is peakier than SWAM's for the first 300 ms on those keys (not an attack overshoot: the rise time and the refit did not change it).
 
 ## Real-time rules for `dsp` and `plugin`
 

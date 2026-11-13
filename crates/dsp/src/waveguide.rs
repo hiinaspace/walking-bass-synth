@@ -14,8 +14,15 @@
 //! landing with an impulse that becomes the sounding contact adds a small hammer pulse; a
 //! pull-off impulse is ignored (the loop keeps ringing at the lower pitch, no thump).
 //! `Pluck::load_s` and finger `pressure_s` (beyond the retune time) are ignored.
+//!
+//! Pluck onset: the string's output (not the loop) fades in over [`PLUCK_RISE_S`] from the
+//! pulse start, after a ramp down over the catch time when the string was ringing
+//! ([`Rise`]). SWAM's string sound starts that much softer (`docs/swam-body-fit.md`).
 
-use crate::gesture::{BridgeForce, CoreParam, FINGERS, FingerTarget, Gesture, StringCore, Tunable};
+use crate::gesture::{
+    BridgeForce, CoreParam, FINGERS, FingerTarget, Gesture, MAX_DAMP_AMOUNT, StringCore, Tunable,
+    glide_progress,
+};
 
 /// Frequency at which the "brightness" decay time is specified.
 pub const HF_HZ: f64 = 2000.0;
@@ -45,6 +52,63 @@ const PLUCK_AMP: f64 = 0.45;
 /// Pluck pulse width at zero force, and how much full force narrows it.
 const PLUCK_WIDTH_S: f64 = 0.0007;
 const PLUCK_WIDTH_FORCE: f64 = 0.2;
+/// Raised-cosine fade-in of the string's output after a pluck pulse starts.
+pub const PLUCK_RISE_S: f64 = 0.004;
+
+/// Gain on a core's output around a pluck: from where it is down to 0 over `pre` samples
+/// (raised cosine, the plucking finger catching a ringing string), then up to 1 over `rise`
+/// samples (raised cosine) from the pulse start. Only the output is shaped; the string's
+/// state is untouched.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Rise {
+    /// Samples relative to the pulse start (negative during the ramp down).
+    i: i64,
+    pre: u32,
+    rise: u32,
+    from: f64,
+    active: bool,
+    gain: f64,
+}
+
+impl Rise {
+    /// Start: the pulse begins `pre` samples from now and the output rises over `rise`.
+    pub(crate) fn start(&mut self, pre: u32, rise: u32) {
+        self.from = self.current();
+        self.pre = pre;
+        self.rise = rise.max(1);
+        self.i = -(pre as i64);
+        self.active = true;
+    }
+
+    /// The gain the next sample would get if nothing changed.
+    fn current(&self) -> f64 {
+        if self.active { self.gain } else { 1.0 }
+    }
+
+    #[inline]
+    pub(crate) fn tick(&mut self) -> f64 {
+        if !self.active {
+            return 1.0;
+        }
+        let i = self.i;
+        let g = if i < 0 {
+            let s = (i + self.pre as i64) as f64 / self.pre as f64;
+            self.from * 0.5 * (1.0 + (std::f64::consts::PI * s).cos())
+        } else if i < self.rise as i64 {
+            0.5 * (1.0 - (std::f64::consts::PI * i as f64 / self.rise as f64).cos())
+        } else {
+            self.active = false;
+            1.0
+        };
+        self.gain = g;
+        self.i += 1;
+        g
+    }
+
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
 
 /// A raised-cosine displacement pulse minus a delayed copy of itself (a pluck-position comb).
 /// Zero-mean, starts and ends with zero slope, so it never clicks and adds no DC.
@@ -168,6 +232,8 @@ pub struct Waveguide {
     /// Lift thump: goes to the output, not into the loop.
     thump: Pulse,
     catch: Catch,
+    /// Output fade around a pluck.
+    rise: Rise,
 
     env: f64,
     env_k: f64,
@@ -215,6 +281,7 @@ impl Waveguide {
             hammer: Pulse::default(),
             thump: Pulse::default(),
             catch: Catch::default(),
+            rise: Rise::default(),
             env: 0.0,
             env_k: 0.0,
             silent: true,
@@ -372,7 +439,9 @@ impl Waveguide {
         let hammer = !was_on && sounding_here && imp > 0.0 && !self.lifting;
         if after != before {
             let target = self.clamp_lf(self.open_hz.log2() + after / 12.0);
-            let ringing = self.ringing();
+            // Any string still running glides, however quiet: SWAM slides a decayed held note
+            // too, and a snap there is a pitch step. Only a silent (stopped) loop retunes at once.
+            let ringing = !self.silent;
             let travel = fin(travel_s, 0.0).clamp(0.0, 5.0) as f64;
             // A finger that was on and still is: it slides while pressed.
             let moving = was_on && self.fingers[f].is_some();
@@ -457,6 +526,7 @@ impl StringCore for Waveguide {
         self.hammer = Pulse::default();
         self.thump = Pulse::default();
         self.catch = Catch::default();
+        self.rise.reset();
         self.env = 0.0;
         self.silent = true;
         if self.fs > 0.0 {
@@ -525,6 +595,10 @@ impl StringCore for Waveguide {
                 let amp = PLUCK_AMP * force * (1.0 + 0.2 * angle);
                 let comb = pos * self.period();
                 self.pluck = Pulse::start(width_s * self.fs, amp, comb, pre);
+                if force > 0.0 {
+                    let rise = (PLUCK_RISE_S * self.fs).round() as u32;
+                    self.rise.start(pre as u32, rise);
+                }
                 self.wake();
             }
             Gesture::Damp { amount, time_s, .. } => {
@@ -534,7 +608,7 @@ impl StringCore for Waveguide {
                     0.05
                 };
                 let amount = if amount.is_finite() {
-                    amount.clamp(0.0, 1.0) as f64
+                    amount.clamp(0.0, MAX_DAMP_AMOUNT) as f64
                 } else {
                     1.0
                 };
@@ -588,11 +662,11 @@ impl Waveguide {
             return thump;
         }
 
-        // Pitch glide (smoothstep in log frequency, monotone).
+        // Pitch glide (`glide_progress` in log frequency, monotone).
         if self.glide_n > 0 {
             self.glide_i += 1;
             let s = (self.glide_i as f64 / self.glide_n as f64).min(1.0);
-            let sh = s * s * (3.0 - 2.0 * s);
+            let sh = glide_progress(s);
             self.lf = self.lf_from + (self.lf_to - self.lf_from) * sh;
             if self.glide_i >= self.glide_n {
                 self.lf = self.lf_to;
@@ -636,7 +710,7 @@ impl Waveguide {
             self.env = 0.0;
             self.silent = true;
         }
-        v + thump
+        v * self.rise.tick() + thump
     }
 }
 
@@ -709,6 +783,47 @@ mod tests {
 
     fn cents(a: f64, b: f64) -> f64 {
         1200.0 * (a / b).log2()
+    }
+
+    /// A slide on a string that has decayed far (below the old 1e-3 "ringing" line, still
+    /// running) glides over the travel time instead of snapping (SWAM slides a held note at
+    /// every age measured, to 4 s).
+    #[test]
+    fn quiet_string_still_glides() {
+        let fs = 48_000.0;
+        let mut w = core(fs);
+        let open = crate::gesture::OPEN_HZ[0];
+        w.gesture(&land(0, 5.0, [0.0; 2]));
+        w.gesture(&pluck());
+        let mut n = 0;
+        while w.env > RINGING * 0.1 {
+            w.tick();
+            n += 1;
+            assert!(n < 60 * 48_000, "never decayed");
+        }
+        assert!(!w.silent);
+        let slide = Gesture::Finger {
+            string: 0,
+            finger: 0,
+            target: FingerTarget::Contact {
+                semis: 7.0,
+                pressure: 1.0,
+            },
+            travel_s: 0.2,
+            pressure_s: 0.005,
+            impulse: [0.0; 2],
+        };
+        w.gesture(&slide);
+        (0..4800).for_each(|_| {
+            w.tick();
+        });
+        // 100 ms into a 200 ms glide from 5 to 7 semitones: between them, not at the end.
+        let c = cents(w.f0(), open);
+        assert!(c > 520.0 && c < 680.0, "mid-glide at {c} cents");
+        (0..9600).for_each(|_| {
+            w.tick();
+        });
+        assert!(cents(w.f0(), open * (7.0f64 / 12.0).exp2()).abs() < 0.01);
     }
 
     /// Hammer-on lands a pulse; the pull-off back is silent (no landing impulse) and

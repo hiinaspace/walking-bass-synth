@@ -266,6 +266,41 @@ What still differs:
 
 ## Adopting it in the synth
 
+**Status (round 4): adopted, with differences.** What went in and what differs from the plan
+below:
+
+- **Bank.** Adopted as a generated table (`bodyfit.emit` writes `MODES` from
+  `tools/bodyfit/out/body_modes.json`; the test `body_matches_fitted_json` holds the running
+  filter to the JSON's 48 kHz response within 0.5 dB). No direct path, no tilt, same
+  normalisation, modes at or above 0.45 fs get gain 0 (instead of clamping their frequency).
+  **Differs:** the bank is not the 24 rows above. Played through the synth, they left the takes
+  4 to 5.6 dB too bright from 1.26 to 2 kHz and 15 to 30 dB short below 45 Hz, on the owner's
+  takes and on the held-out SWAM renders alike. The shipped bank keeps those 24 modes under one
+  common gain (copy: `body_modes_probe.json`) and adds four (24.5, 55.8, 1424 and 5325 Hz),
+  fitted by `fit.py --correct takes_correction.json --extend 4` to the probe target corrected by
+  the measured error. Third-octave LTAS against SWAM on the takes: 1.9 dB rms (waveguide), 1.8
+  (FD); 2 kHz third still +3.9 / +2.0, 49 Hz -4.6 on both.
+- **Test.** Changed as suggested (71 > 50 Hz, 170 > 135 Hz, 170 Hz > 4 x 270 Hz).
+- **String fade-in.** Adopted on the waveguide as described (`PLUCK_RISE_S = 0.004`). Longer
+  rises (10, 20 ms) did not lower the takes' crest factor, so it stays 4 ms.
+- **Noise burst.** Adopted as described, in the engine (one `Burst` per string, started on
+  each `Pluck`, added after the bank inside the body amount). Peak
+  `0.008 * 0.45 * 1.06 * force^1.7` (1.06 is the default pluck angle's gain). Same on both
+  cores. It measures about 3 dB stronger than SWAM's on the takes (-47.9 / -49.3 dB against
+  -51 / -52, 4-8 kHz re 100-150 ms); not trimmed.
+- **FD core (not in the plan).** The FD string was 15 to 32 dB darker than the waveguide above
+  500 Hz, so the bank alone left it 11.5 dB rms off SWAM. Its pluck release went from 1 ms to
+  0.3 ms and `Switch` runs its output through a fitted shelf match (`fd::CoreMatch`) to the bare
+  waveguide's spectrum; `PLUCK_GAIN_DB` was refitted with a peak cap. See
+  `docs/architecture.md`.
+- **Level.** `OUTPUT_TRIM` is +14.05 dB: the takes are within 1 dB of SWAM on both cores.
+  **Not met:** the takes' crest factor is 2.1 to 3.3 dB over SWAM's on three of four (both
+  cores), and on FD overlapping hard notes on keys 52/53 pass the limiter knee by up to 1.2 dB.
+- **Not done:** the pluck width and loading time are unchanged (3 ms from the interpreter); the
+  non-harmonic residual is still 5 to 9 dB below SWAM's.
+
+The original plan:
+
 `crates/dsp/src/body.rs`:
 
 1. Replace `MODES` with the 24 rows above (frequency, Q, gain). The SVF prewarps each mode, so

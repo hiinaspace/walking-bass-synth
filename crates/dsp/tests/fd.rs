@@ -280,7 +280,8 @@ fn decay_sweep_other_rates() {
 
 /// RMS level (dB) over the first 300 ms after a velocity-80 pluck of a held note on `core`,
 /// through the whole engine (the measure `PLUCK_GAIN_DB` is fitted to).
-fn held_rms(e: &mut Engine, core: f64, string: usize, semis: f32) -> f64 {
+/// (RMS over the first 300 ms, peak over the first 150 ms) of one pluck, dB.
+fn held_rms(e: &mut Engine, core: f64, string: usize, semis: f32) -> (f64, f64) {
     let fs = e.sample_rate();
     e.set_param(Param::Core, core);
     e.reset();
@@ -294,24 +295,41 @@ fn held_rms(e: &mut Engine, core: f64, string: usize, semis: f32) -> f64 {
     for chunk in buf[d..].chunks_mut(BLOCK) {
         e.process(chunk);
     }
-    rms_db(&buf[d..d + (0.3 * fs) as usize])
+    let pk = buf[d..d + (0.15 * fs) as usize]
+        .iter()
+        .fold(0.0f32, |m, v| m.max(v.abs()));
+    (
+        rms_db(&buf[d..d + (0.3 * fs) as usize]),
+        20.0 * (pk as f64).log10(),
+    )
 }
 
-/// Max |FD - waveguide| level over `cases` at `fs`.
+/// The level rule `PLUCK_GAIN_DB` was fitted to: the FD pluck's 300 ms RMS matches the
+/// waveguide's unless that would put its peak more than 1 dB over the waveguide's, then the
+/// whole table sits 0.4 dB lower (the takes' loudness match).
+const PEAK_ALLOW_DB: f64 = 1.0;
+const TABLE_OFFSET_DB: f64 = -0.4;
+
+/// Max distance from the level rule over `cases` at `fs`.
 fn level_gap(fs: f64, cases: &[(usize, f32)]) -> f64 {
     let mut e = Engine::default();
     e.prepare(fs);
     let mut worst = 0.0f64;
     for &(s, st) in cases {
-        let d = held_rms(&mut e, 1.0, s, st) - held_rms(&mut e, 0.0, s, st);
-        eprintln!("{fs:.0} string {s} +{st}: FD - waveguide {d:+.2} dB");
+        let (fd, wg) = (held_rms(&mut e, 1.0, s, st), held_rms(&mut e, 0.0, s, st));
+        let d = (fd.0 - wg.0).max(fd.1 - wg.1 - PEAK_ALLOW_DB) - TABLE_OFFSET_DB;
+        eprintln!(
+            "{fs:.0} string {s} +{st}: FD - waveguide rms {:+.2} peak {:+.2}, off the rule {d:+.2} dB",
+            fd.0 - wg.0,
+            fd.1 - wg.1
+        );
         worst = worst.max(d.abs());
     }
     worst
 }
 
-/// Plucks on the FD string are as loud as on the waveguide everywhere on the neck (the
-/// level table is fitted at 48 kHz; its residual there is below 0.1 dB).
+/// Plucks on the FD string are as loud as on the waveguide everywhere on the neck, by the
+/// rule above (the level table is fitted at 48 kHz; its residual there is below 0.1 dB).
 #[test]
 fn pluck_level_matches_the_waveguide() {
     let cases = [

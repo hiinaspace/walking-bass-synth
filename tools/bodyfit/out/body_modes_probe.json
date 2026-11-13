@@ -1,0 +1,140 @@
+{
+ "about": "Fitted body for crates/dsp/src/body.rs: parallel TPT SVF bandpasses (unity peak, k = 1/Q) with signed gains, plus direct path through a one-pole low-pass, then the output one-pole low-pass(es); normalise to unit mean power gain 40 Hz-2 kHz on a log grid as body.rs does. Replaces MODES, DIRECT, DIRECT_LP_HZ and TILT_HZ.",
+ "sample_rate_designed": 48000.0,
+ "fit_band_hz": [
+  42.0,
+  2500.0
+ ],
+ "hf_db_above_2500": 0.0,
+ "gain_reg": 0.1,
+ "weighted_rms_err_db": 0.17,
+ "max_err_db": 0.74,
+ "ir_minus40db_ms": 80.0,
+ "direct_gain": -0.023337,
+ "direct_lp_hz": 20000.0,
+ "output_lp_hz": [
+  19999.48
+ ],
+ "modes": [
+  {
+   "freq_hz": 51.026,
+   "q": 3.4317,
+   "gain": 0.337777
+  },
+  {
+   "freq_hz": 58.719,
+   "q": 4.7269,
+   "gain": 2.758745
+  },
+  {
+   "freq_hz": 68.224,
+   "q": 4.2614,
+   "gain": -9.02357
+  },
+  {
+   "freq_hz": 86.701,
+   "q": 6.1105,
+   "gain": -1.960628
+  },
+  {
+   "freq_hz": 98.562,
+   "q": 5.4263,
+   "gain": 2.798474
+  },
+  {
+   "freq_hz": 115.578,
+   "q": 4.4927,
+   "gain": 5.312422
+  },
+  {
+   "freq_hz": 138.932,
+   "q": 5.9377,
+   "gain": 0.564338
+  },
+  {
+   "freq_hz": 166.894,
+   "q": 4.6472,
+   "gain": 7.085541
+  },
+  {
+   "freq_hz": 211.69,
+   "q": 7.6707,
+   "gain": -1.683649
+  },
+  {
+   "freq_hz": 229.063,
+   "q": 3.6533,
+   "gain": -1.250117
+  },
+  {
+   "freq_hz": 318.956,
+   "q": 4.3278,
+   "gain": 1.451772
+  },
+  {
+   "freq_hz": 326.771,
+   "q": 6.0804,
+   "gain": -1.108379
+  },
+  {
+   "freq_hz": 400.949,
+   "q": 6.0781,
+   "gain": 0.528217
+  },
+  {
+   "freq_hz": 514.893,
+   "q": 4.5784,
+   "gain": 3.164907
+  },
+  {
+   "freq_hz": 541.493,
+   "q": 3.3671,
+   "gain": -4.130579
+  },
+  {
+   "freq_hz": 592.694,
+   "q": 2.9188,
+   "gain": 1.495579
+  },
+  {
+   "freq_hz": 721.787,
+   "q": 3.9247,
+   "gain": -0.370224
+  },
+  {
+   "freq_hz": 953.29,
+   "q": 7.6976,
+   "gain": -0.144453
+  },
+  {
+   "freq_hz": 1151.054,
+   "q": 12.5385,
+   "gain": -0.022334
+  },
+  {
+   "freq_hz": 1292.587,
+   "q": 4.4206,
+   "gain": 0.119275
+  },
+  {
+   "freq_hz": 1408.584,
+   "q": 1.9975,
+   "gain": -0.349651
+  },
+  {
+   "freq_hz": 1587.322,
+   "q": 1.8992,
+   "gain": 0.162232
+  },
+  {
+   "freq_hz": 2599.707,
+   "q": 6.5901,
+   "gain": 0.00503
+  },
+  {
+   "freq_hz": 3102.245,
+   "q": 2.3736,
+   "gain": 0.008937
+  }
+ ]
+}

@@ -156,7 +156,7 @@ fn read_smf(bytes: &[u8]) -> Result<Vec<Timed>, String> {
 /// Built-in demo: two bars of walking bass in F at 120 bpm, 480 ppq.
 /// Rows are (tick, key, velocity 0..127, note-on?) ; note-off velocity is release velocity.
 /// Keys are written as SWAM reads them (40 = E1), played with the default transpose of -12.
-/// Bar 1: F A C, D hammered on from C, Eb staccato, ghost D.
+/// Bar 1: F A C, a quick slide from C to D, Eb staccato, ghost D.
 /// Bar 2: Bb sliding up to D, F, E, then F.
 const DEMO_PPQ: u16 = 480;
 const DEMO_TEMPO_US: u32 = 500_000;
@@ -165,7 +165,7 @@ const DEMO: &[(u32, u8, u8, bool)] = &[
     (0,    41, 100, true),  (440,  41, 64, false),   // F1
     (480,  45, 90,  true),  (910,  45, 64, false),   // A1
     (960,  48, 99,  true),                           // C2 ...
-    (1200, 50, 64,  true),                           // ... D2 hammered on (softer, over held C2)
+    (1200, 50, 40,  true),                           // ... D2, a quick slide (soft, over held C2)
     (1250, 48, 64,  false), (1420, 50, 64, false),   // release C2 (background), then D2
     (1440, 51, 92,  true),  (1530, 51, 127, false),  // Eb2 staccato, fast release
     (1680, 50, 10,  true),  (1760, 50, 64, false),   // ghost note

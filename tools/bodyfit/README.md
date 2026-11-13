@@ -21,6 +21,14 @@ from the repo root, each inside a memory cap, for example:
 | Bank fit | `fit [--modes 24] [--sweep 8,12,16,24,32]` | `target.npz` | `out/body_modes.json`, `plots/fit.png` |
 | Attack | `attack --body out/body_modes.json [--attack out/attack.json]` | held, repeat WAVs | `tables/attack_bands.npz`, `plots/attack_bands.png` |
 | Audition | `audition --body ... --attack ...` | `cache/bodyfit/takes-bare/`, SWAM and r1c takes | `cache/takes/synth-bodyfit/*.wav`, `plots/audition.png` |
+| Takes correction | `fit --correct out/takes_correction.json --extend 4 --out out/body_modes.json` | `target.npz`, the base bank named in the correction | `out/body_modes.json` (base modes under one gain plus N extra) |
+| Emit | `emit [--json PATH] [--check]` | `out/body_modes.json` | `MODES` in `crates/dsp/src/body.rs`, `check_48k` in the JSON |
+| Evidence | `evalr4 NAME=DIR[:BAREDIR] ... [--json OUT] [--names a,b] [--midi DIR] [--swam DIR]` | synth renders (and their `body=0` renders), SWAM renders, the MIDI | printout: LUFS, peaks, crest, third-octave and octave LTAS, early/late bands, rise, centroid, 4-8 kHz burst, non-harmonic residual |
+
+`out/body_modes_probe.json` is the 24-mode bank fitted from the probes alone;
+`out/takes_correction.json` is minus the mean third-octave error of the synth with that bank
+on the four takes (waveguide core), which `--correct` applies from 800 Hz to 5.5 kHz and below
+45 Hz. `--modes-only` fits without a direct path or output low-pass (Q at most 12).
 
 `bodyrs.py` is the Python twin of `body.rs` (same bilinear SVF bandpasses, direct path,
 one-pole low-passes and normalisation); `attackmodel.py` is the offline twin of the proposed
