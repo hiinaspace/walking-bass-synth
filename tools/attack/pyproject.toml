@@ -1,0 +1,35 @@
+[project]
+name = "attack"
+version = "0.1.0"
+description = "Black-box study of a reference plucked bass's note onset, and onset mechanisms tested on a finite-difference string"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT OR Apache-2.0" }
+authors = [{ name = "Hiina", email = "hiina@hiina.space" }]
+dependencies = [
+  "numpy",
+  "scipy",
+  "soundfile",
+  "matplotlib",
+  "pyloudnorm",
+  "mido",
+  "numba",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/attack"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "NPY"]
+
+[dependency-groups]
+dev = ["ruff>=0.17.5"]
