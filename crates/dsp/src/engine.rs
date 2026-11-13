@@ -1,9 +1,10 @@
-//! The engine the plugin and the render tool both run: interpreter -> string core -> body.
+//! The engine the plugin and the render tool both run: interpreter -> four string cores ->
+//! body.
 
 use crate::body::Body;
-use crate::gesture::{OPEN_HZ, StringCore};
+use crate::gesture::{BridgeForce, CoreParam, Gesture, OPEN_HZ, STRINGS, StringCore, Tunable};
 use crate::interp::{InterpParams, Interpreter, MidiEvent, PedalMode};
-use crate::waveguide::{CoreParam, Tunable, Waveguide};
+use crate::switch::Switch;
 
 /// Every engine parameter, addressable by enum (plugin) or by name (`render --set`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,10 +41,13 @@ pub enum Param {
     PluckDelay,
     /// Semitones from MIDI key to sounding note, integer -24..=12 (default -12: key 40 = E1).
     Transpose,
+    /// String model for all four strings: 0 = waveguide, 1 = finite difference. Safe to
+    /// change while playing (the old model fades out).
+    Core,
 }
 
 impl Param {
-    pub const ALL: [Param; 16] = [
+    pub const ALL: [Param; 17] = [
         Param::GainDb,
         Param::BodyAmount,
         Param::Decay,
@@ -60,6 +64,7 @@ impl Param {
         Param::GhostVel,
         Param::PluckDelay,
         Param::Transpose,
+        Param::Core,
     ];
 
     pub fn name(self) -> &'static str {
@@ -80,6 +85,7 @@ impl Param {
             Param::GhostVel => "ghost_vel",
             Param::PluckDelay => "pluck_delay",
             Param::Transpose => "transpose",
+            Param::Core => "core",
         }
     }
 
@@ -92,6 +98,8 @@ impl Param {
 pub const DEFAULT_DECAY_S: f64 = 3.5;
 pub const DEFAULT_BRIGHTNESS_S: f64 = 0.35;
 pub const DEFAULT_BODY: f64 = 1.0;
+/// Default string model (0 = waveguide, 1 = finite difference).
+pub const DEFAULT_CORE: u32 = 0;
 
 const MAX_PENDING: usize = 1024;
 const SMOOTH_S: f64 = 0.02;
@@ -101,11 +109,25 @@ const DC_HZ: f64 = 5.0;
 const OUTPUT_TRIM: f64 = 5.623_413_251_903_491; // +15.0 dB
 /// Soft limiter: linear below the knee, asymptotic to 1.0 above it.
 const KNEE: f64 = 0.8;
+/// Weight of the normal (into the top plate) bridge-force component in the scalar body
+/// input, which is `parallel + BODY_NORMAL_WEIGHT * normal` summed over the strings. The
+/// body takes one input until it models both directions.
+pub const BODY_NORMAL_WEIGHT: f64 = 1.0;
 
-/// Interpreter + string core + body. No allocation after [`Engine::prepare`].
-pub struct Engine<C: StringCore + Tunable = Waveguide> {
+/// Scalar body drive from one string's bridge force.
+#[inline]
+fn body_drive(f: BridgeForce) -> f64 {
+    f.parallel + BODY_NORMAL_WEIGHT * f.normal
+}
+
+/// Interpreter + one string core per string + body. No allocation after [`Engine::prepare`].
+///
+/// Generic over the core type: everything core-specific goes through [`StringCore`] and
+/// [`Tunable`], so another core (or an enum switching between cores) drops in here.
+pub struct Engine<C: StringCore + Tunable = Switch> {
     interp: Interpreter,
-    core: C,
+    /// String `s` is prepared at `OPEN_HZ[s]`; gestures are routed by their string.
+    cores: [C; STRINGS],
     body: Body,
     sample_rate: f64,
     now: u64,
@@ -124,17 +146,20 @@ pub struct Engine<C: StringCore + Tunable = Waveguide> {
     resets: u64,
 }
 
-impl Default for Engine<Waveguide> {
+impl Default for Engine<Switch> {
     fn default() -> Self {
-        Self::new(Waveguide::new())
+        let mut e = Self::new(std::array::from_fn(|_| Switch::new()));
+        e.set_param(Param::Core, DEFAULT_CORE as f64);
+        e
     }
 }
 
 impl<C: StringCore + Tunable> Engine<C> {
-    pub fn new(core: C) -> Self {
+    /// `cores[s]` plays string `s` (0 = E1 .. 3 = G2).
+    pub fn new(cores: [C; STRINGS]) -> Self {
         Self {
             interp: Interpreter::default(),
-            core,
+            cores,
             body: Body::default(),
             sample_rate: 0.0,
             now: 0,
@@ -165,10 +190,11 @@ impl<C: StringCore + Tunable> Engine<C> {
     pub fn prepare(&mut self, sample_rate: f64) {
         self.sample_rate = sample_rate;
         self.interp.prepare(sample_rate);
-        self.core.prepare(sample_rate, OPEN_HZ[0]);
-        self.core.set_core_param(CoreParam::Decay, DEFAULT_DECAY_S);
-        self.core
-            .set_core_param(CoreParam::Brightness, DEFAULT_BRIGHTNESS_S);
+        for (core, &hz) in self.cores.iter_mut().zip(&OPEN_HZ) {
+            core.prepare(sample_rate, hz);
+            core.set_core_param(CoreParam::Decay, DEFAULT_DECAY_S);
+            core.set_core_param(CoreParam::Brightness, DEFAULT_BRIGHTNESS_S);
+        }
         self.body.prepare(sample_rate);
         self.smooth_k = 1.0 - (-1.0 / (SMOOTH_S * sample_rate)).exp();
         self.dc_r = (-std::f64::consts::TAU * DC_HZ / sample_rate).exp();
@@ -178,7 +204,7 @@ impl<C: StringCore + Tunable> Engine<C> {
     /// Clear all sounding state (keeps parameters).
     pub fn reset(&mut self) {
         self.interp.reset();
-        self.core.reset();
+        self.cores.iter_mut().for_each(|c| c.reset());
         self.body.reset();
         self.now = 0;
         self.next_due = None;
@@ -198,8 +224,17 @@ impl<C: StringCore + Tunable> Engine<C> {
         &self.interp
     }
 
-    pub fn core(&self) -> &C {
-        &self.core
+    /// The string cores, index = string.
+    pub fn cores(&self) -> &[C; STRINGS] {
+        &self.cores
+    }
+
+    /// Apply a gesture to its string now, bypassing the interpreter (tests, core A/B tools).
+    /// Gestures for strings that do not exist are ignored.
+    pub fn apply_gesture(&mut self, g: &Gesture) {
+        if let Some(c) = self.cores.get_mut(g.string() as usize) {
+            c.gesture(g);
+        }
     }
 
     /// Events dropped because more than 1024 arrived in one block.
@@ -243,11 +278,20 @@ impl<C: StringCore + Tunable> Engine<C> {
                 return;
             }
             Param::Decay => {
-                self.core.set_core_param(CoreParam::Decay, v);
+                self.cores
+                    .iter_mut()
+                    .for_each(|c| c.set_core_param(CoreParam::Decay, v));
                 return;
             }
             Param::Brightness => {
-                self.core.set_core_param(CoreParam::Brightness, v);
+                self.cores
+                    .iter_mut()
+                    .for_each(|c| c.set_core_param(CoreParam::Brightness, v));
+                return;
+            }
+            Param::Core => {
+                let i = v.round().clamp(0.0, 1.0) as u32;
+                self.cores.iter_mut().for_each(|c| c.select_core(i));
                 return;
             }
             Param::PluckPos => ip.pluck_pos = v as f32,
@@ -276,7 +320,7 @@ impl<C: StringCore + Tunable> Engine<C> {
                 break;
             }
             if let Some(g) = self.interp.pop_due(self.now) {
-                self.core.gesture(&g);
+                self.apply_gesture(&g);
             }
             self.next_due = self.interp.next_due();
         }
@@ -313,7 +357,11 @@ impl<C: StringCore + Tunable> Engine<C> {
                 ev_i += 1;
             }
 
-            let s = self.core.tick();
+            // Fixed summation order, so the output stays deterministic.
+            let mut s = 0.0;
+            for c in self.cores.iter_mut() {
+                s += body_drive(c.tick());
+            }
             self.body_amt += (self.body_target - self.body_amt) * self.smooth_k;
             self.body.set_amount(self.body_amt);
             let b = self.body.tick(s);
@@ -326,13 +374,14 @@ impl<C: StringCore + Tunable> Engine<C> {
             if !v.is_finite() {
                 // Never expected; keep the output bounded if it happens.
                 self.resets += 1;
-                self.core.reset();
+                self.cores.iter_mut().for_each(|c| c.reset());
                 self.body.reset();
                 self.dc_x1 = 0.0;
                 self.dc_y1 = 0.0;
                 v = 0.0;
             }
-            *o = v as f32;
+            // Below -600 dBFS is silence; never hand the host an f32 subnormal.
+            *o = if v.abs() < 1e-30 { 0.0 } else { v as f32 };
             self.now += 1;
         }
         if n == 0 {

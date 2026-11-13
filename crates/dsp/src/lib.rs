@@ -4,11 +4,15 @@
 
 pub mod body;
 pub mod engine;
+pub mod fd;
 pub mod gesture;
 pub mod interp;
+pub mod switch;
 pub mod waveguide;
 
 pub use engine::{Engine, Param};
-pub use gesture::{Gesture, StringCore};
+pub use fd::Fd;
+pub use gesture::{BridgeForce, FingerTarget, Gesture, StringCore};
 pub use interp::{InterpParams, Interpreter, MidiEvent, PedalMode};
+pub use switch::Switch;
 pub use waveguide::Waveguide;

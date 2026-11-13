@@ -24,6 +24,14 @@ pub enum PedalModeParam {
     ForceLegato,
 }
 
+#[derive(Enum, Debug, PartialEq, Eq, Clone, Copy)]
+pub enum CoreParam {
+    #[name = "Waveguide"]
+    Waveguide,
+    #[name = "Finite difference"]
+    FiniteDifference,
+}
+
 #[derive(Params)]
 pub struct WalkingBassParams {
     #[id = "gain"]
@@ -58,6 +66,9 @@ pub struct WalkingBassParams {
     pub transpose: IntParam,
     #[id = "logmidi"]
     pub log_midi: BoolParam,
+    /// String model for all four strings.
+    #[id = "core"]
+    pub core: EnumParam<CoreParam>,
 }
 
 fn pedal_param(m: dsp::PedalMode) -> PedalModeParam {
@@ -194,6 +205,14 @@ impl Default for WalkingBassParams {
             )
             .with_unit(" st"),
             log_midi: BoolParam::new("Log MIDI", true),
+            core: EnumParam::new(
+                "String model",
+                if dsp::engine::DEFAULT_CORE == 1 {
+                    CoreParam::FiniteDifference
+                } else {
+                    CoreParam::Waveguide
+                },
+            ),
         }
     }
 }
@@ -264,6 +283,13 @@ impl WalkingBass {
                 },
             ),
             (Param::Transpose, p.transpose.value() as f64),
+            (
+                Param::Core,
+                match p.core.value() {
+                    CoreParam::Waveguide => 0.0,
+                    CoreParam::FiniteDifference => 1.0,
+                },
+            ),
         ];
         for (param, v) in values {
             let i = param_index(param);
@@ -313,7 +339,7 @@ impl WalkingBass {
                 (timing, me, Kind::NoteOff, key, velocity, ch)
             }
             NoteEvent::Choke { timing, .. } => {
-                // A host choke: stop the string fast (as CC120, all sound off).
+                // A host choke: stop every string fast (as CC120, all sound off).
                 let me = MidiEvent::Cc {
                     channel: 0,
                     cc: 120,

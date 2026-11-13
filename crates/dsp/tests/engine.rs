@@ -2,17 +2,19 @@
 
 mod common;
 use common::*;
-use dsp::waveguide::{CoreParam, Tunable};
-use dsp::{Engine, Gesture, MidiEvent, Param, StringCore};
+use dsp::gesture::{BridgeForce, CoreParam, OPEN_HZ, STRINGS, Tunable};
+use dsp::{Engine, FingerTarget, Gesture, MidiEvent, Param, StringCore};
 
 const RATES: [f64; 3] = [44_100.0, 48_000.0, 96_000.0];
 
+/// Written 40..79 (sounding E1 to G4) on whichever string the interpreter picks: the same
+/// pitches the single-string engine played.
 #[test]
-fn pitch_within_3_cents_e1_to_g3_at_all_rates() {
+fn pitch_within_3_cents_e1_to_g4_at_all_rates() {
     let mut worst: (f64, u8, f64) = (0.0, 0, 0.0);
     for &sr in &RATES {
-        // Sounding E1 (MIDI 28) to G3 (55), played as SWAM keys (default transpose -12).
-        for note in 28u8..=55 {
+        // Sounding E1 (MIDI 28) to G4 (67), played as SWAM keys (default transpose -12).
+        for note in 28u8..=67 {
             for body in [0.0, dsp::engine::DEFAULT_BODY] {
                 let mut e = engine(sr);
                 e.set_param(Param::BodyAmount, body);
@@ -56,7 +58,7 @@ fn released_note_decays_below_minus_90_db_and_stays_there() {
                 last.iter().all(|&v| v == 0.0),
                 "note {note} @ {sr}: tail not exactly silent"
             );
-            assert!(e.core().is_silent());
+            assert!(e.cores().iter().all(|c| c.is_silent()));
             // No DC in the sounding part.
             let sounding = &x[..tail_start];
             let mean = sounding.iter().map(|&v| v as f64).sum::<f64>() / sounding.len() as f64;
@@ -78,7 +80,8 @@ fn held_note_decays_on_its_own() {
 fn slide_is_monotone_in_pitch() {
     for &sr in &RATES {
         let mut e = engine(sr);
-        // Pluck A1 (key 45) hard, then a very soft legato note a fifth up = slow slide.
+        // Pluck A1 (key 45, the open A string) hard, then a very soft legato note a fifth up
+        // = slow slide on the A string.
         let mut x = render(&mut e, &[(0.0, on(45, 0.9))], 0.5);
         let mut trace = Vec::new();
         e.handle_event(0, on(52, 0.05));
@@ -88,7 +91,7 @@ fn slide_is_monotone_in_pitch() {
         while done < n {
             e.process(&mut buf);
             x.extend_from_slice(&buf);
-            trace.push(e.core().f0());
+            trace.push(e.cores()[1].f0());
             done += BLOCK;
         }
         // Core pitch trajectory: monotone non-decreasing, ends on target.
@@ -331,17 +334,20 @@ proptest::proptest! {
 #[derive(Default)]
 struct Recorder {
     t: u64,
+    open_hz: f64,
     log: Vec<(u64, Gesture)>,
 }
 
 impl StringCore for Recorder {
-    fn prepare(&mut self, _sr: f64, _open_hz: f64) {}
+    fn prepare(&mut self, _sr: f64, open_hz: f64) {
+        self.open_hz = open_hz;
+    }
     fn gesture(&mut self, g: &Gesture) {
         self.log.push((self.t, *g));
     }
-    fn tick(&mut self) -> f64 {
+    fn tick(&mut self) -> BridgeForce {
         self.t += 1;
-        0.0
+        BridgeForce::default()
     }
     fn reset(&mut self) {
         self.t = 0;
@@ -351,6 +357,127 @@ impl StringCore for Recorder {
 
 impl Tunable for Recorder {
     fn set_core_param(&mut self, _p: CoreParam, _v: f64) {}
+}
+
+fn recorder_engine(sr: f64) -> Engine<Recorder> {
+    let mut e = Engine::new(std::array::from_fn(|_| Recorder::default()));
+    e.prepare(sr);
+    e
+}
+
+/// Every gesture any string received, in time order (stable across strings).
+fn merged_log(e: &Engine<Recorder>) -> Vec<(u64, Gesture)> {
+    let mut log: Vec<_> = e.cores().iter().flat_map(|c| c.log.clone()).collect();
+    log.sort_by_key(|x| x.0);
+    log
+}
+
+#[test]
+fn engine_prepares_each_string_and_routes_gestures_by_string() {
+    let mut e = recorder_engine(48_000.0);
+    for (c, hz) in e.cores().iter().zip(OPEN_HZ) {
+        assert_eq!(c.open_hz, hz);
+    }
+    // Keys on the four strings: E1, A1, D2, G2 (written 40, 45, 50, 55), all plucked.
+    let ev: Vec<(u64, MidiEvent)> = [40u8, 45, 50, 55]
+        .iter()
+        .enumerate()
+        .map(|(k, &key)| (1000 * k as u64, on(key, 0.8)))
+        .collect();
+    run_blocks(&mut e, &ev, 6000, 64);
+    for (s, c) in e.cores().iter().enumerate() {
+        assert!(c.log.iter().all(|(_, g)| g.string() as usize == s));
+        let plucks = c
+            .log
+            .iter()
+            .filter(|(_, g)| matches!(g, Gesture::Pluck { .. }))
+            .count();
+        assert_eq!(plucks, 1, "string {s}: {:?}", c.log);
+    }
+}
+
+/// Four strings ringing at once (driven directly, as the interpreter never does) come out
+/// as the sum of each string alone: the engine sums bridge forces into one linear body.
+#[test]
+fn four_strings_ringing_sum() {
+    let sr = 48_000.0;
+    let n = (1.0 * sr) as usize;
+    let pluck = |s: u8| Gesture::Pluck {
+        string: s,
+        force: 0.15,
+        pos: 0.22,
+        angle: 0.3,
+        load_s: 0.003,
+    };
+    let render_strings = |strings: &[u8]| {
+        let mut e = engine(sr);
+        for &s in strings {
+            e.apply_gesture(&Gesture::Finger {
+                string: s,
+                finger: 0,
+                target: FingerTarget::Contact {
+                    semis: 2.0,
+                    pressure: 1.0,
+                },
+                travel_s: 0.0,
+                pressure_s: 0.005,
+                impulse: [0.0; 2],
+            });
+            e.apply_gesture(&pluck(s));
+        }
+        let mut x = vec![0.0f32; n];
+        for chunk in x.chunks_mut(BLOCK) {
+            e.process(chunk);
+        }
+        x
+    };
+    let all = render_strings(&[0, 1, 2, 3]);
+    let alone: Vec<Vec<f32>> = (0..STRINGS as u8).map(|s| render_strings(&[s])).collect();
+    assert!(
+        peak(&all) < 0.8,
+        "keep below the limiter knee: {}",
+        peak(&all)
+    );
+    for a in &alone {
+        assert!(peak(a) > 0.01);
+    }
+    let mut err = 0.0f64;
+    for i in 0..n {
+        let sum: f64 = alone.iter().map(|a| a[i] as f64).sum();
+        err = err.max((all[i] as f64 - sum).abs());
+    }
+    eprintln!(
+        "max |all - sum of each| = {err:.2e}, peak {:.3}",
+        peak(&all)
+    );
+    assert!(err < 1e-5, "{err}");
+}
+
+/// Hammer-on then pull-off sounds the lower note again, in tune.
+#[test]
+fn hammer_on_pull_off_returns_to_the_lower_pitch() {
+    for &sr in &RATES {
+        for key in [45u8, 52, 59] {
+            let mut e = engine(sr);
+            let ev = [
+                (0.0, on(key, 0.9)),
+                (0.4, on(key + 3, 0.5)),
+                (0.8, off(key + 3, 0.5)),
+            ];
+            let x = render(&mut e, &ev, 2.0);
+            let up = measure_f0(&x, sr, 0.5, 0.25).unwrap();
+            assert!(
+                cents(up, midi_hz(key as f64 - 9.0)).abs() < 3.0,
+                "{key} up {up}"
+            );
+            let back = measure_f0(&x, sr, 0.9, 0.9).unwrap();
+            let c = cents(back, midi_hz(key as f64 - 12.0));
+            assert!(
+                c.abs() < 3.0,
+                "key {key} @ {sr}: back at {back:.3} Hz ({c:+.2} cents)"
+            );
+        }
+    }
 }
 
 /// Feed (absolute sample, event) through `process` in blocks of `block` samples.
@@ -383,8 +510,7 @@ fn short_notes_never_pluck_after_their_note_off() {
     let ms = |t: f64| (t * sr / 1000.0).round() as u64;
     for delay_ms in [2.0, 10.0, 30.0, 50.0] {
         for len_ms in [20.0, 5.0] {
-            let mut e = Engine::new(Recorder::default());
-            e.prepare(sr);
+            let mut e = recorder_engine(sr);
             e.set_param(Param::PluckDelay, delay_ms / 1000.0);
             let mut ev = Vec::new();
             let mut offs = Vec::new();
@@ -414,7 +540,7 @@ fn short_notes_never_pluck_after_their_note_off() {
             offs.push(ms(1800.0) + 20);
             ev.sort_by_key(|x| x.0);
             run_blocks(&mut e, &ev, ms(2300.0) as usize, 64);
-            let log = &e.core().log;
+            let log = &merged_log(&e);
             let plucks: Vec<u64> = log
                 .iter()
                 .filter(|(_, g)| matches!(g, Gesture::Pluck { .. }))

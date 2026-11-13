@@ -1,30 +1,21 @@
 //! PLACEHOLDER string core: a single-delay-loop (Karplus-Strong style) string in `f64`.
 //!
 //! It is here so the interpreter, engine, plugin and render tool have something clean and
-//! in tune to drive. Round 3 replaces it with a finite-difference string behind the same
+//! in tune to drive. Round 3 adds a finite-difference string behind the same
 //! [`StringCore`] trait.
 //!
 //! Loop: `v[n] = excitation[n] + catch * extra_loss * L(lagrange(line, D))`, where `L` is a
 //! one-pole loss filter set from two decay times (T60 at the fundamental and at `hf_hz`).
 //! `D` is solved every control update as `fs / f0 - phase_delay(L, f0)` so the loop
 //! delay is exactly one period of `f0`.
+//!
+//! How it realises the gesture contract: one polarisation only (the bridge force's `normal`
+//! is always 0). Finger slots are tracked; the contact nearest the bridge sets the pitch. A
+//! landing with an impulse that becomes the sounding contact adds a small hammer pulse; a
+//! pull-off impulse is ignored (the loop keeps ringing at the lower pitch, no thump).
+//! `Pluck::load_s` and finger `pressure_s` (beyond the retune time) are ignored.
 
-use crate::gesture::{Gesture, StringCore};
-
-/// Tunable knobs specific to a string core (the gesture trait carries none).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CoreParam {
-    /// T60 at the fundamental, seconds.
-    Decay,
-    /// T60 at [`HF_HZ`], seconds (clamped to at most `Decay`).
-    Brightness,
-}
-
-/// A string core with tunable knobs. Separate from [`StringCore`] so the contract trait
-/// stays exactly as specified.
-pub trait Tunable {
-    fn set_core_param(&mut self, p: CoreParam, value: f64);
-}
+use crate::gesture::{BridgeForce, CoreParam, FINGERS, FingerTarget, Gesture, StringCore, Tunable};
 
 /// Frequency at which the "brightness" decay time is specified.
 pub const HF_HZ: f64 = 2000.0;
@@ -43,8 +34,6 @@ const LIFT_RATE_DB_S: f64 = 50.0;
 const LIFT_REF_HZ: f64 = 55.0;
 const LIFT_RATE_EXP: f64 = 1.5;
 const LIFT_RATE_MAX_DB_S: f64 = 300.0;
-/// How fast a re-stopped finger (pedal catching a released note) ends the lift damping.
-const CATCH_RELEASE_S: f64 = 0.005;
 const MUTE_RATE_DB_S: f64 = 3000.0;
 const DAMP_SMOOTH_S: f64 = 0.002;
 const CATCH_GAIN: f64 = 0.2;
@@ -150,6 +139,8 @@ pub struct Waveguide {
     glide_n: u32,
     f0: f64,
     delay: f64,
+    /// Left-hand finger slots: `(semis, pressure)` when in contact.
+    fingers: [Option<(f64, f64)>; FINGERS],
 
     // Loss filter.
     t60_f0: f64,
@@ -167,6 +158,7 @@ pub struct Waveguide {
     damp_k: f64,
     ghost_rate: f64,
     pass_gain: f64,
+    /// A `Damp` (or `Mute`) is in force.
     lifting: bool,
     /// The plucking hand rests on the string (`Mute`); only a new pluck ends it.
     muted: bool,
@@ -203,6 +195,7 @@ impl Waveguide {
             glide_n: 0,
             f0: 0.0,
             delay: 0.0,
+            fingers: [None; FINGERS],
             t60_f0: 3.5,
             t60_hf: 0.35,
             loss_a: 0.0,
@@ -326,6 +319,87 @@ impl Waveguide {
         h0 * x0 + h1 * x1 + h2 * x2 + h3 * x3
     }
 
+    /// The contact nearest the bridge: `(slot, semis, pressure)`.
+    fn sounding(&self) -> Option<(usize, f64, f64)> {
+        let mut best: Option<(usize, f64, f64)> = None;
+        for (f, c) in self.fingers.iter().enumerate() {
+            if let Some((semis, pressure)) = *c
+                && best.is_none_or(|b| semis > b.1)
+            {
+                best = Some((f, semis, pressure));
+            }
+        }
+        best
+    }
+
+    fn ringing(&self) -> bool {
+        !self.silent && self.env > RINGING
+    }
+
+    fn finger(
+        &mut self,
+        finger: u8,
+        target: FingerTarget,
+        travel_s: f32,
+        pressure_s: f32,
+        impulse: [f32; 2],
+    ) {
+        let f = finger as usize;
+        if f >= FINGERS {
+            return;
+        }
+        let fin = |v: f32, def: f32| if v.is_finite() { v } else { def };
+        let was_on = self.fingers[f].is_some();
+        let before = self.sounding().map_or(0.0, |c| c.1);
+        self.fingers[f] = match target {
+            FingerTarget::Released => None,
+            FingerTarget::Contact { semis, pressure } => Some((
+                fin(semis, 0.0).max(0.0) as f64,
+                fin(pressure, 1.0).clamp(0.0, 1.0) as f64,
+            )),
+        };
+        let now = self.sounding();
+        let (after, pressure) = now.map_or((0.0, 1.0), |c| (c.1, c.2));
+        // Ghost (dead) note damping follows the sounding contact's pressure.
+        self.ghost_rate = if pressure < 0.5 {
+            600.0 + 600.0 * (1.0 - pressure / 0.5)
+        } else {
+            0.0
+        };
+        let sounding_here = now.is_some_and(|c| c.0 == f);
+        let imp = (impulse[0] as f64).hypot(impulse[1] as f64);
+        let imp = if imp.is_finite() { imp.min(4.0) } else { 0.0 };
+        let hammer = !was_on && sounding_here && imp > 0.0 && !self.lifting;
+        if after != before {
+            let target = self.clamp_lf(self.open_hz.log2() + after / 12.0);
+            let ringing = self.ringing();
+            let travel = fin(travel_s, 0.0).clamp(0.0, 5.0) as f64;
+            // A finger that was on and still is: it slides while pressed.
+            let moving = was_on && self.fingers[f].is_some();
+            if ringing && moving && travel > 0.0 {
+                self.start_glide(target, travel);
+            } else if ringing {
+                // A finger landing, leaving or moving at once: a quick retune.
+                let t = if self.fingers[f].is_none() {
+                    (fin(pressure_s, 0.0) as f64).clamp(0.0, 0.05)
+                } else {
+                    0.0
+                };
+                self.start_glide(target, if t > 0.0 { t } else { HAMMER_TIME_S });
+            } else {
+                self.lf = target;
+                self.glide_n = 0;
+                self.update_tuning();
+            }
+        }
+        if hammer {
+            let target = self.clamp_lf(self.open_hz.log2() + after / 12.0);
+            let comb = 0.3 * self.fs / target.exp2();
+            self.hammer = Pulse::start(HAMMER_WIDTH_S * self.fs, HAMMER_AMP * imp, comb, 0.0);
+            self.wake();
+        }
+    }
+
     fn start_glide(&mut self, target_lf: f64, time_s: f64) {
         let n = (time_s * self.fs).round().max(1.0) as u32;
         self.lf_from = self.lf;
@@ -367,6 +441,7 @@ impl StringCore for Waveguide {
         self.line.iter_mut().for_each(|x| *x = 0.0);
         self.wpos = 0;
         self.lf = self.clamp_lf(self.open_hz.log2());
+        self.fingers = [None; FINGERS];
         self.glide_i = 0;
         self.glide_n = 0;
         self.loss_z = 0.0;
@@ -395,51 +470,14 @@ impl StringCore for Waveguide {
             return;
         }
         match *g {
-            Gesture::Stop {
-                semis,
-                glide_s,
-                pressure,
+            Gesture::Finger {
+                finger,
+                target,
+                travel_s,
+                pressure_s,
+                impulse,
                 ..
-            } => {
-                let semis = if semis.is_finite() { semis as f64 } else { 0.0 };
-                let target = self.clamp_lf(self.open_hz.log2() + semis.max(0.0) / 12.0);
-                let pressure = if pressure.is_finite() {
-                    pressure.clamp(0.0, 1.0) as f64
-                } else {
-                    1.0
-                };
-                self.ghost_rate = if pressure < 0.5 {
-                    600.0 + 600.0 * (1.0 - pressure / 0.5)
-                } else {
-                    0.0
-                };
-                let glide_s = if glide_s.is_finite() {
-                    glide_s.clamp(0.0, 5.0) as f64
-                } else {
-                    0.0
-                };
-                let ringing = !self.silent && self.env > RINGING;
-                if glide_s > 0.0 && ringing {
-                    self.start_glide(target, glide_s);
-                } else if ringing {
-                    // Hammer-on (or a fresh landing on a string still sounding): quick retune.
-                    self.start_glide(target, HAMMER_TIME_S);
-                    if !self.lifting {
-                        let comb = 0.3 * self.fs / target.exp2();
-                        self.hammer = Pulse::start(HAMMER_WIDTH_S * self.fs, HAMMER_AMP, comb, 0.0);
-                    }
-                } else {
-                    self.lf = target;
-                    self.glide_n = 0;
-                    self.update_tuning();
-                }
-                // The finger is down again: a lift in progress stops damping (a sustain
-                // pedal catching a released note). A mute stays until the next pluck.
-                if self.lifting && !self.muted {
-                    self.lifting = false;
-                    self.set_damp_target(0.0, CATCH_RELEASE_S);
-                }
-            }
+            } => self.finger(finger, target, travel_s, pressure_s, impulse),
             Gesture::Pluck {
                 force, pos, angle, ..
             } => {
@@ -470,10 +508,13 @@ impl StringCore for Waveguide {
                     };
                     pre = ramp as f64;
                 }
-                // Lift/mute damping ends: the finger is on the string again.
-                self.lifting = false;
-                self.muted = false;
-                self.set_damp_target(0.0, 0.0);
+                // A mute ends: the resting hand is the one that plucks. A left-hand damping
+                // stays until `Damp { amount: 0 }`.
+                if self.muted {
+                    self.lifting = false;
+                    self.muted = false;
+                    self.set_damp_target(0.0, 0.0);
+                }
                 // Slightly brighter (narrower pulse) with force, as SWAM: brightness barely
                 // moves with velocity. Ghost notes are duller.
                 let mut width_s = PLUCK_WIDTH_S * (1.0 - PLUCK_WIDTH_FORCE * force.powf(0.6));
@@ -486,19 +527,32 @@ impl StringCore for Waveguide {
                 self.pluck = Pulse::start(width_s * self.fs, amp, comb, pre);
                 self.wake();
             }
-            Gesture::Lift { time_s, .. } => {
+            Gesture::Damp { amount, time_s, .. } => {
                 let t = if time_s.is_finite() {
                     time_s.clamp(0.0, 5.0) as f64
                 } else {
                     0.05
                 };
-                self.lifting = true;
-                let rate = LIFT_RATE_DB_S * (self.f0 / LIFT_REF_HZ).powf(LIFT_RATE_EXP);
-                self.set_damp_target(rate.min(LIFT_RATE_MAX_DB_S), t);
-                if !self.silent && self.env > RINGING {
-                    let speed = (0.015 / t.max(0.001)).min(1.0);
-                    let amp = 0.02 * speed * self.env.min(0.5) / 0.5;
-                    self.thump = Pulse::start(0.008 * self.fs, amp, 0.0, 0.0);
+                let amount = if amount.is_finite() {
+                    amount.clamp(0.0, 1.0) as f64
+                } else {
+                    1.0
+                };
+                if self.muted {
+                    // The right hand is already stopping the string; only a pluck ends that.
+                } else if amount > 0.0 {
+                    self.lifting = true;
+                    let rate = LIFT_RATE_DB_S * (self.f0 / LIFT_REF_HZ).powf(LIFT_RATE_EXP);
+                    self.set_damp_target(amount * rate.min(LIFT_RATE_MAX_DB_S), t);
+                    if self.ringing() {
+                        let speed = (0.015 / t.max(0.001)).min(1.0);
+                        let amp = 0.02 * amount * speed * self.env.min(0.5) / 0.5;
+                        self.thump = Pulse::start(0.008 * self.fs, amp, 0.0, 0.0);
+                    }
+                } else if self.lifting {
+                    // The finger presses again (a sustain pedal catching a released note).
+                    self.lifting = false;
+                    self.set_damp_target(0.0, t);
                 }
             }
             Gesture::Mute { time_s, .. } => {
@@ -514,7 +568,18 @@ impl StringCore for Waveguide {
         }
     }
 
-    fn tick(&mut self) -> f64 {
+    fn tick(&mut self) -> BridgeForce {
+        BridgeForce {
+            parallel: self.tick_loop(),
+            normal: 0.0,
+        }
+    }
+}
+
+impl Waveguide {
+    /// One sample of the (single-polarisation) loop output.
+    #[inline]
+    fn tick_loop(&mut self) -> f64 {
         if self.line.is_empty() {
             return 0.0;
         }
@@ -588,12 +653,7 @@ mod tests {
     #[test]
     fn loss_filter_matches_decay_targets() {
         let mut w = core(48_000.0);
-        w.gesture(&Gesture::Stop {
-            string: 0,
-            semis: 5.0,
-            glide_s: 0.0,
-            pressure: 1.0,
-        });
+        w.gesture(&land(0, 5.0, [0.0; 2]));
         let f0 = w.f0();
         let mag = |f: f64| {
             let wv = std::f64::consts::TAU * f / 48_000.0;
@@ -609,6 +669,116 @@ mod tests {
     #[test]
     fn silent_core_outputs_zero() {
         let mut w = core(44_100.0);
-        assert!((0..10_000).all(|_| w.tick() == 0.0));
+        assert!((0..10_000).all(|_| w.tick() == BridgeForce::default()));
+    }
+
+    fn land(finger: u8, semis: f32, impulse: [f32; 2]) -> Gesture {
+        Gesture::Finger {
+            string: 0,
+            finger,
+            target: FingerTarget::Contact {
+                semis,
+                pressure: 1.0,
+            },
+            travel_s: 0.0,
+            pressure_s: 0.005,
+            impulse,
+        }
+    }
+
+    fn lift(finger: u8, impulse: [f32; 2]) -> Gesture {
+        Gesture::Finger {
+            string: 0,
+            finger,
+            target: FingerTarget::Released,
+            travel_s: 0.0,
+            pressure_s: 0.005,
+            impulse,
+        }
+    }
+
+    fn pluck() -> Gesture {
+        Gesture::Pluck {
+            string: 0,
+            force: 0.8,
+            pos: 0.22,
+            angle: 0.3,
+            load_s: 0.003,
+        }
+    }
+
+    fn cents(a: f64, b: f64) -> f64 {
+        1200.0 * (a / b).log2()
+    }
+
+    /// Hammer-on lands a pulse; the pull-off back is silent (no landing impulse) and
+    /// returns to the lower contact's pitch.
+    #[test]
+    fn hammer_on_pulses_and_pull_off_does_not() {
+        let fs = 48_000.0;
+        let mut w = core(fs);
+        let open = crate::gesture::OPEN_HZ[0];
+        w.gesture(&land(0, 5.0, [0.0; 2]));
+        w.gesture(&pluck());
+        (0..4800).for_each(|_| {
+            w.tick();
+        });
+        w.gesture(&land(1, 7.0, [0.0, 1.0]));
+        assert!(w.hammer.active, "hammer-on must land a pulse");
+        (0..4800).for_each(|_| {
+            w.tick();
+        });
+        assert!(cents(w.f0(), open * (7.0f64 / 12.0).exp2()).abs() < 0.01);
+        assert!(!w.hammer.active);
+        w.gesture(&lift(1, [0.6, 0.0]));
+        assert!(!w.hammer.active, "a pull-off must not land a hammer pulse");
+        (0..4800).for_each(|_| {
+            w.tick();
+        });
+        assert!(cents(w.f0(), open * (5.0f64 / 12.0).exp2()).abs() < 0.01);
+        // A finger landing behind the sounding one changes nothing, impulse or not.
+        w.gesture(&land(1, 2.0, [0.0, 1.0]));
+        assert!(!w.hammer.active && w.glide_n == 0);
+        // All fingers off: the open string.
+        w.gesture(&lift(0, [0.0; 2]));
+        w.gesture(&lift(1, [0.0; 2]));
+        (0..4800).for_each(|_| {
+            w.tick();
+        });
+        assert!(cents(w.f0(), open).abs() < 0.01);
+    }
+
+    /// `Damp` does not move the pitch, `Damp { amount: 0 }` ends it, and a pluck does not.
+    #[test]
+    fn damp_is_explicit() {
+        let mut w = core(48_000.0);
+        w.gesture(&land(0, 3.0, [0.0; 2]));
+        w.gesture(&pluck());
+        w.gesture(&Gesture::Damp {
+            string: 0,
+            amount: 1.0,
+            time_s: 0.03,
+        });
+        assert!(w.lifting);
+        w.gesture(&pluck());
+        assert!(w.lifting, "a pluck does not end a left-hand damping");
+        w.gesture(&Gesture::Damp {
+            string: 0,
+            amount: 0.0,
+            time_s: 0.005,
+        });
+        assert!(!w.lifting);
+        w.gesture(&Gesture::Mute {
+            string: 0,
+            time_s: 0.01,
+        });
+        w.gesture(&Gesture::Damp {
+            string: 0,
+            amount: 0.0,
+            time_s: 0.005,
+        });
+        assert!(w.muted, "only a pluck ends a mute");
+        w.gesture(&pluck());
+        assert!(!w.muted && !w.lifting);
     }
 }

@@ -2,34 +2,68 @@
 //!
 //! All quantities are physical or normalised, never MIDI. See `docs/architecture.md`.
 
+/// Strings on the instrument: 0 = E1, 1 = A1, 2 = D2, 3 = G2.
+pub const STRINGS: usize = 4;
+
+/// Left-hand finger slots per string.
+pub const FINGERS: usize = 2;
+
+/// Where one left-hand finger slot wants to be.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FingerTarget {
+    /// Off the string.
+    Released,
+    /// On the string. `semis` is the fully-stopped pitch above the open string (fractional
+    /// allowed; 0 = at the nut). `pressure` 0..1: 1 = fully stopped, low = a ghost/dead note
+    /// with its own calibrated damping.
+    Contact { semis: f32, pressure: f32 },
+}
+
 /// What the two hands are doing to one string.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Gesture {
-    /// Left hand: put (or move) the stopping finger on a string.
-    /// `semis` is the pitch above the open string in semitones (fractional allowed);
-    /// 0.0 means open string (no finger). `glide_s` is how long the finger takes to
-    /// travel from where it is now: 0 = land fresh (hammer-on if the string is ringing),
-    /// >0 = slide while pressed. `pressure` 0..1 (1 = fully stopped, low = ghost/dead note).
-    Stop {
+    /// Left hand, one persistent finger slot (`finger` < [`FINGERS`]).
+    ///
+    /// `Contact` on a released slot: the finger lands (`impulse` != 0 makes it a hammer-on).
+    /// `Contact` on a slot already in contact: it moves there over `travel_s` while pressed (a
+    /// slide; 0 = as fast as the core allows). `Released`: the finger leaves over
+    /// `pressure_s`; `impulse` != 0 makes it a pull-off pluck. Releasing does NOT damp.
+    ///
+    /// The sounding length is set by the contact nearest the bridge (the highest `semis`);
+    /// open string = all slots released.
+    ///
+    /// `impulse` is the signed transverse impulse the finger gives the string,
+    /// `[parallel to the board, normal to it]`, normalised (about 1 = a firm hammer-on).
+    Finger {
         string: u8,
-        semis: f32,
-        glide_s: f32,
-        pressure: f32,
+        finger: u8,
+        target: FingerTarget,
+        travel_s: f32,
+        pressure_s: f32,
+        impulse: [f32; 2],
     },
-    /// Left hand: lift the finger over `time_s`. The string is damped as the finger
-    /// leaves (this is how a walking-bass note ends).
-    Lift { string: u8, time_s: f32 },
-    /// Right hand: pluck. `force` 0..1 (maps to newtons inside the core), `pos` is the
-    /// pluck point as a fraction of the current sounding length (bridge to stopping finger)
-    /// from the bridge, so a stopped note is never plucked behind the finger. `angle`
-    /// 0 = parallel to the board, 1 = straight into it.
+    /// Left hand relaxes onto the string: the explicit end-of-note damping. `amount` 0 = none
+    /// (also cancels a damping in progress: the pedal catching a note), 1 = the calibrated
+    /// note-off rate, reached over `time_s`.
+    Damp {
+        string: u8,
+        amount: f32,
+        time_s: f32,
+    },
+    /// Right hand. `force` 0..1 (maps to newtons inside the core). `pos` is the pluck point as a
+    /// fraction of the CURRENT sounding length from the bridge, so a stopped note is never
+    /// plucked behind the finger. `angle` 0 = parallel to the board, 1 = straight into it.
+    /// `load_s` is how long the finger loads the string before letting go.
+    /// A pluck ends a [`Gesture::Mute`] on that string (the same hand); it does not end a
+    /// [`Gesture::Damp`].
     Pluck {
         string: u8,
         force: f32,
         pos: f32,
         angle: f32,
+        load_s: f32,
     },
-    /// Right hand: rest the plucking finger on the string to stop it.
+    /// Right hand rests on the string: hard stop (panic, all-sound-off).
     Mute { string: u8, time_s: f32 },
 }
 
@@ -37,12 +71,21 @@ impl Gesture {
     /// The string this gesture acts on.
     pub fn string(&self) -> u8 {
         match *self {
-            Gesture::Stop { string, .. }
-            | Gesture::Lift { string, .. }
+            Gesture::Finger { string, .. }
+            | Gesture::Damp { string, .. }
             | Gesture::Pluck { string, .. }
             | Gesture::Mute { string, .. } => string,
         }
     }
+}
+
+/// Force one string puts on the bridge, in two polarisations.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BridgeForce {
+    /// Parallel to the top plate (the polarisation a pizzicato mostly excites).
+    pub parallel: f64,
+    /// Normal to the top plate.
+    pub normal: f64,
 }
 
 /// One physical string model. Every core (the placeholder waveguide now, the
@@ -53,13 +96,31 @@ pub trait StringCore {
     /// Apply a gesture at the current sample.
     fn gesture(&mut self, g: &Gesture);
     /// One sample of transverse force on the bridge.
-    fn tick(&mut self) -> f64;
+    fn tick(&mut self) -> BridgeForce;
     /// Silence the string and clear all state (keeps the preparation).
     fn reset(&mut self);
 }
 
+/// Tunable knobs of a string core that the engine exposes as parameters. Separate from
+/// [`StringCore`] so the gesture contract carries none; a core ignores knobs it lacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreParam {
+    /// T60 at the fundamental, seconds.
+    Decay,
+    /// T60 at 2 kHz, seconds (clamped to at most `Decay`).
+    Brightness,
+}
+
+/// A string core with tunable knobs.
+pub trait Tunable {
+    fn set_core_param(&mut self, p: CoreParam, value: f64);
+    /// Choose the string model, for a core that holds more than one (0 = waveguide,
+    /// 1 = finite difference). Single-model cores ignore it.
+    fn select_core(&mut self, _index: u32) {}
+}
+
 /// Open-string frequencies, string 0 = E1 .. 3 = G2 (equal temperament, A4 = 440 Hz).
-pub const OPEN_HZ: [f64; 4] = [
+pub const OPEN_HZ: [f64; STRINGS] = [
     41.203_444_614_108_74,
     55.0,
     73.416_191_979_351_6,
@@ -67,4 +128,4 @@ pub const OPEN_HZ: [f64; 4] = [
 ];
 
 /// MIDI note number of each open string.
-pub const OPEN_NOTE: [u8; 4] = [28, 33, 38, 43];
+pub const OPEN_NOTE: [u8; STRINGS] = [28, 33, 38, 43];
