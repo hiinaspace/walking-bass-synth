@@ -3,7 +3,7 @@
     uv run --project tools/refgap python -m refgap.round5 ours <label> <render-binary> [k=v ...]
     uv run --project tools/refgap python -m refgap.round5 swam
     uv run --project tools/refgap python -m refgap.round5 table <label> [<label> ...]
-    uv run --project tools/refgap python -m refgap.round5 audition <r4-bin> <r5-bin> [<label>=<bin> ...]
+    uv run --project tools/refgap python -m refgap.round5 audition <r4-bin> <r5-bin> [<label>=<bin>]
 
 `ours` renders the r5_notes and r5_gate40 schedules (already rendered through SWAM by
 refgap.render) with the given binary on core 1, plus r5_gate40 with fbi=0 for the open-E gate,
