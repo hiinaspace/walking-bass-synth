@@ -3,7 +3,7 @@
     uv run --project tools/refgap python -m refgap.round5 ours <label> <render-binary> [k=v ...]
     uv run --project tools/refgap python -m refgap.round5 swam
     uv run --project tools/refgap python -m refgap.round5 table <label> [<label> ...]
-    uv run --project tools/refgap python -m refgap.round5 audition <r4-binary> <r5-binary>
+    uv run --project tools/refgap python -m refgap.round5 audition <r4-binary> <r5-binary> [<label>=<binary> ...]
 
 `ours` renders the r5_notes and r5_gate40 schedules (already rendered through SWAM by
 refgap.render) with the given binary on core 1, plus r5_gate40 with fbi=0 for the open-E gate,
@@ -191,7 +191,7 @@ def match(clips: dict[str, np.ndarray]) -> tuple[dict[str, np.ndarray], float]:
     return {k: v * 10 ** (shift / 20) for k, v in out.items()}, LUFS + shift
 
 
-def audition(r4_bin: str, r5_bin: str) -> None:
+def audition(r4_bin: str, r5_bin: str, extra: dict[str, str] | None = None) -> None:
     """2.5 s clips of every r5_notes note from SWAM, the round-4 core and this build, matched
     within a note, plus the first 20 s of take a as phrase.wav."""
     srcs = {
@@ -199,6 +199,9 @@ def audition(r4_bin: str, r5_bin: str) -> None:
         "r4": OUT / "r4" / "r5_notes.wav",
         "r5": OUT / "r5" / "r5_notes.wav",
     }
+    extra = extra or {}
+    for lab in extra:  # variants already rendered by `ours <label> <binary>`
+        srcs[lab] = OUT / lab / "r5_notes.wav"
     xs = {k: load_multi(v) for k, v in srcs.items()}
     for k in xs:
         (AUD / k).mkdir(parents=True, exist_ok=True)
@@ -212,7 +215,7 @@ def audition(r4_bin: str, r5_bin: str) -> None:
         log.append(dict(note=f"k{key}_v{vel}", lufs=lu))
     take = ROOT / "corpus" / "takes" / "2026-11-12_s_take1_a.mid"
     ph = {"swam": ROOT / "cache" / "takes" / "swam" / "2026-11-12_s_take1_a.wav"}
-    for lab, binary in (("r4", r4_bin), ("r5", r5_bin)):
+    for lab, binary in (("r4", r4_bin), ("r5", r5_bin), *extra.items()):
         w = OUT / lab / "take_a.wav"
         if not w.exists():
             cmd = [*CAP, "--", binary, str(take), str(w), "--set", "core=1"]
@@ -233,7 +236,7 @@ if __name__ == "__main__":
         ours(a[1], a[2], a[3:])
         table([a[1]])
     elif a[0] == "audition":
-        audition(a[1], a[2])
+        audition(a[1], a[2], dict(s.split("=", 1) for s in a[3:]))
     elif a[0] == "swam":
         swam()
         table(["swam"])
