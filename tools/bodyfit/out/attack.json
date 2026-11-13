@@ -1,0 +1,13 @@
+{
+ "level": 0.008,
+ "attack_ms": 0.5,
+ "decay_ms": 4.0,
+ "hp_hz": 4000.0,
+ "lp_hz": 16000.0,
+ "pitch_exp": 0.0,
+ "force_exp": 0.7,
+ "lead_ms": 0.0,
+ "post_body": true,
+ "rise_ms": 4.0,
+ "seed": 7
+}
