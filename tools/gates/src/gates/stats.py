@@ -114,7 +114,13 @@ def stats(d, q):
     lv = lv - np.nanmax(lv, 1, keepdims=True)
     tilt = [float(np.nanmedian(lv[(fk >= a) & (fk < b)])) for a, b in itertools.pairwise(TILT)]
     return dict(
-        tilt=tilt, band=out, own=float(np.nanmedian(own)), knee=kn, open=op, n=int(ok.sum())
+        cents=[float(np.median(cents)), float(np.abs(cents - np.median(cents)).max())],
+        tilt=tilt,
+        band=out,
+        own=float(np.nanmedian(own)),
+        knee=kn,
+        open=op,
+        n=int(ok.sum()),
     )
 
 
@@ -138,7 +144,7 @@ def main():
     g = {"real": gates([r for r in g if r["src"] == "iowa" and 0 <= r.get("semis", -1) <= 12])}
     g |= {a: gates(d["gates"]) for a, d in ds.items()}
     print(
-        "percentiles 10 50 90       late brightening       its treble             its bass             ripple"
+        "percentiles 10 50 90     late brightening    treble              bass               ripple"
     )
     for a, r in g.items():
         for la in ("pp", "mf", "ff"):
@@ -169,6 +175,7 @@ def main():
             f"{a:10s} off own line {r['own']:.2f} dB | knee {kn} | open/stop",
             np.round(r["open"], 2),
             r["n"],
+            f"| cents {r['cents'][0]:.0f}, worst {r['cents'][1]:.0f}",
         )
 
 

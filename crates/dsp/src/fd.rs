@@ -228,7 +228,7 @@ impl CoreMatch {
 /// taken out (`tools/gates`, `admittance`).
 const OWN_LOSS: [[f64; 3]; 4] = [
     [4.5, 741.4, 7.6],
-    [9.5, 687.0, 10.4],
+    [9.5, 687.0, 5.0],
     [10.5, 137.6, 4.2],
     [16.0, 4.1, 1.4],
 ];
@@ -248,6 +248,20 @@ pub const POL_DETUNE: f64 = 1.012;
 /// Pluck direction from the normal, radians, and how far one pluck strays from it.
 pub const PLUCK_ANGLE: f64 = 0.8;
 pub const PLUCK_ANGLE_VAR: f64 = 0.25;
+/// Pluck level by string and semitone, dB: two thirds of the way to equal loudness, the evening
+/// out a player does by ear. (The recorded bass, played by feel, varies by 3 to 4 dB.)
+#[rustfmt::skip]
+const COUPLED_GAIN_DB: [[f64; 25]; 4] = [
+    [-1.4, -1.6, -3.0, -4.3, -5.8, -1.4, 1.5, 0.6, -0.5, -0.2, 0.7, 0.6, 0.0, -0.6, -1.6, -3.0, -3.5, -0.6, 1.8, 2.6, 2.4, 3.5, 4.0, 3.4, 4.4],
+    [-2.1, 2.1, 0.5, -0.8, -0.0, 1.0, 0.7, 0.6, -0.4, -2.5, -2.6, -4.1, -0.4, 2.4, 2.9, 2.5, 2.6, 3.4, 4.5, 4.0, 4.0, 3.9, 3.8, 4.3, 5.4],
+    [-2.0, -0.1, 0.4, -1.1, -2.4, -3.5, -4.0, -1.6, 1.3, 2.3, 2.2, 2.4, 3.5, 4.3, 4.4, 3.7, 3.5, 4.4, 4.1, 4.6, 4.3, 5.2, 5.5, 5.0, 5.2],
+    [-7.8, -4.7, -1.2, 2.2, 2.5, 0.8, 2.7, 3.5, 3.6, 4.3, 3.6, 3.4, 3.6, 3.9, 4.3, 4.3, 4.7, 4.9, 4.9, 5.1, 5.1, 5.0, 4.1, 4.1, 5.2],
+];
+/// The coupled string's clearance over the board against the real one at the default
+/// interference, and how many octaves the control moves it. Contact adds buzz to hard notes and
+/// is not what makes notes beat, so they beat the same at every force.
+const COUPLED_GAP_SCALE: f64 = 0.08;
+const COUPLED_FBI_OCTAVES: f64 = 8.0;
 /// Release time added to [`PLUCK_RELEASE_S`] at zero force.
 pub const SOFT_RELEASE_S: f64 = 0.0012;
 /// Pluck point: relative spread from one pluck to the next.
@@ -1837,7 +1851,12 @@ impl Fd {
         let hi = ((BOARD_END_M / g.h).floor() as usize).min(g.n - 1);
         (self.c_lo, self.c_hi) = (lo, hi);
         self.gap_m = if self.fbi > 0.0 && self.pluck_dir > 0.0 {
-            BOARD_GAP_SCALE * (FBI_OCTAVES * (FBI_DEFAULT - self.fbi)).exp2()
+            let (base, oct) = if self.coupled {
+                (COUPLED_GAP_SCALE, COUPLED_FBI_OCTAVES)
+            } else {
+                (BOARD_GAP_SCALE, FBI_OCTAVES)
+            };
+            base * (oct * (FBI_DEFAULT - self.fbi)).exp2()
         } else {
             f64::INFINITY
         };
@@ -1875,7 +1894,10 @@ impl Fd {
         let room = (pos * ls).min((1.0 - pos) * ls - grid.width).max(0.0);
         let width = PLUCK_WIDTH_M.min(2.0 * room);
         let gain_db = if self.coupled {
-            0.0
+            let x = self.stop_semis().clamp(0.0, 24.0);
+            let (i, t) = (x as usize, x.fract());
+            let row = &COUPLED_GAIN_DB[self.string];
+            row[i] + (row[(i + 1).min(24)] - row[i]) * t
         } else {
             table_at(&PLUCK_GAIN_DB[self.string], self.stop_semis())
         };
@@ -2003,6 +2025,10 @@ impl Fd {
                 self.pol.u2[l] += d[0] * x;
                 self.pol2.u2[l] += d[1] * x;
             }
+        }
+        // The board is under the normal polarisation; tension modulation is taken from it too.
+        if self.gap_m.is_finite() || self.tmod > 0.0 {
+            self.nonlinear(g);
         }
         self.pol.rotate();
         self.pol2.rotate();

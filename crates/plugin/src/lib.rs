@@ -30,6 +30,8 @@ pub enum CoreParam {
     Waveguide,
     #[name = "Finite difference"]
     FiniteDifference,
+    #[name = "String and body"]
+    Coupled,
 }
 
 #[derive(Params)]
@@ -292,6 +294,7 @@ impl WalkingBass {
                 match p.core.value() {
                     CoreParam::Waveguide => 0.0,
                     CoreParam::FiniteDifference => 1.0,
+                    CoreParam::Coupled => 2.0,
                 },
             ),
             (Param::Interference, step(&p.fbi)),

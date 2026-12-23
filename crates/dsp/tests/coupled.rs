@@ -48,8 +48,12 @@ fn rms(x: &[f32]) -> f64 {
 
 #[test]
 fn full_force_everywhere_stays_bounded_and_dies_away() {
-    for fs in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
+    // Default contact, then the most contact and tension the controls allow.
+    let cases = [44_100.0, 48_000.0, 96_000.0].map(|f| [(f, 0.8, 0.0), (f, 1.0, 1.0)]);
+    for (fs, fbi, tmod) in cases.into_iter().flatten().chain([(192_000.0, 1.0, 1.0)]) {
         let mut e = coupled(fs);
+        e.set_param(Param::Interference, fbi);
+        e.set_param(Param::TensionMod, tmod);
         e.set_param(Param::Decay, 1e3); // clamped to the longest the parameter allows
         for i in 0..40u32 {
             for s in 0..4u8 {
@@ -71,8 +75,14 @@ fn full_force_everywhere_stays_bounded_and_dies_away() {
 
 #[test]
 fn silence_after_note_off_is_exact_zero() {
-    for fs in [48_000.0, 96_000.0] {
+    for (fs, fbi, tmod) in [
+        (48_000.0, 0.8, 0.0),
+        (48_000.0, 1.0, 1.0),
+        (96_000.0, 1.0, 1.0),
+    ] {
         let mut e = coupled(fs);
+        e.set_param(Param::Interference, fbi);
+        e.set_param(Param::TensionMod, tmod);
         for key in [40u8, 47, 55, 62] {
             let on = MidiEvent::NoteOn {
                 channel: 0,
@@ -171,8 +181,15 @@ fn cpu_share_of_a_block() {
     if cfg!(debug_assertions) {
         return;
     }
-    for (fs, limit) in [(48_000.0, 0.35), (96_000.0, f64::INFINITY)] {
+    for (fs, amount, limit) in [
+        (48_000.0, 0.0, 0.30),
+        (48_000.0, 1.0, 0.60),
+        (96_000.0, 0.0, f64::INFINITY),
+        (96_000.0, 1.0, f64::INFINITY),
+    ] {
         let mut e = coupled(fs);
+        e.set_param(Param::Interference, 0.8 + 0.2 * amount);
+        e.set_param(Param::TensionMod, amount);
         let (mut total, mut worst, mut n) = (0.0, 0.0f64, 0);
         let mut buf = [0.0f32; BLOCK];
         for b in 0..(4.0 * fs / BLOCK as f64) as usize {
@@ -192,7 +209,7 @@ fn cpu_share_of_a_block() {
         let block = BLOCK as f64 / fs;
         let share = total / n as f64 / block;
         eprintln!(
-            "coupled, {fs} Hz: mean {:.1}% of a block, worst {:.1}%",
+            "coupled, {fs} Hz, contact {amount}: mean {:.1}% of a block, worst {:.1}%",
             100.0 * share,
             100.0 * worst / block
         );

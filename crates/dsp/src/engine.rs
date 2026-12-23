@@ -132,6 +132,8 @@ fn body_drive(f: BridgeForce) -> f64 {
     f.parallel + BODY_NORMAL_WEIGHT * f.normal
 }
 
+/// Level of core 2 against the others, so the same take comes out as loud on each.
+const COUPLED_TRIM: f64 = 1.05;
 /// Knock of a full-force pluck on the bridge (core 2): one sine cycle, newtons and seconds. The
 /// recordings have a burst at 200 Hz to 2.5 kHz that is gone by 60 ms and is no partial.
 const KNOCK_N: f64 = 1.0;
@@ -457,7 +459,7 @@ impl<C: StringCore + Tunable> Engine<C> {
             self.body_amt += (self.body_target - self.body_amt) * self.smooth_k;
             self.body.set_amount(self.body_amt);
             let b = if self.coupled {
-                s + noise
+                COUPLED_TRIM * (s + noise)
             } else {
                 self.body.tick(s, noise)
             };
