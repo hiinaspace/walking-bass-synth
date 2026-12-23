@@ -23,12 +23,33 @@ from gates.schedules import MIDI, OPEN
 OUT = Path("cache/r6/gates")
 
 
+_ref: list = []
+
+
+def room_noise(e) -> np.ndarray:
+    """Noise under an Iowa note. The A, D and G files were noise-gated, so their own quietest
+    part says nothing about the hiss under the notes; the ungated E files, from the same chain
+    and at the same level (about -110 dB per partial on every string's tail), stand in."""
+    seg, gated = R.parent_floor(e["parent"])
+    if not gated:
+        return seg
+    if not _ref:
+        ps = {
+            q[0]["parent"]
+            for q in R.entries()
+            if q[0].get("source") == "iowa" and q[0].get("string") == "E"
+        }
+        segs = [s for s, g in (R.parent_floor(p) for p in sorted(ps)) if not g]
+        _ref.append(sorted(segs, key=lambda s: float(np.mean(s**2)))[len(segs) // 2])
+    return _ref[0]
+
+
 def one_real(job):
     e, f0, midi = job
     x, fs = R.mono(R.ROOT / e["path"])
     noise = None
     if e["source"] == "iowa":
-        noise, gated = R.parent_floor(e["parent"])
+        noise = room_noise(e)
     elif len(x) >= 1.3 * fs:
         noise, x = x[-int(0.3 * fs) :], x[: -int(0.3 * fs)]
     s = e.get("string")

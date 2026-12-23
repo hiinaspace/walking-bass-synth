@@ -3,13 +3,14 @@
 //! ```text
 //! render <in.mid> <out.wav> [--sr 48000] [--tail 3.0] [--set name=value ...]
 //! render --demo <out.wav> [--sr ...] [--tail ...] [--set ...]
+//! render --notes <in.txt> <out.wav> [...]   (lines: seconds string semis velocity hold)
 //! render --demo-mid <out.mid>        (write the built-in demo as a MIDI file)
 //! render --list-params
 //! ```
 
 use std::process::ExitCode;
 
-use dsp::{Engine, MidiEvent, Param};
+use dsp::{Engine, FingerTarget, Gesture, InterpParams, MidiEvent, Param};
 use midly::num::{u4, u7, u15, u28};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
 
@@ -243,6 +244,74 @@ fn write_demo_mid(path: &str) -> Result<(), String> {
         .map_err(|e| format!("cannot write {path}: {e}"))
 }
 
+/// Notes on named strings, bypassing the interpreter's choice of string: each line is
+/// `seconds string(0..3) semitones velocity(1..127) hold`. The finger lands 60 ms early.
+fn read_notes(text: &str) -> Result<Vec<(f64, Gesture)>, String> {
+    let p = InterpParams::default();
+    let mut out = Vec::new();
+    for (i, l) in text.lines().enumerate().filter(|(_, l)| !l.is_empty()) {
+        let v: Vec<f64> = l.split_whitespace().flat_map(str::parse).collect();
+        let [t, s, semis, vel, hold] = v[..] else {
+            return Err(format!("line {}: want five numbers", i + 1));
+        };
+        let string = s as u8;
+        let finger = |on: bool| Gesture::Finger {
+            string,
+            finger: 0,
+            target: if on {
+                FingerTarget::Contact {
+                    semis: semis as f32,
+                    pressure: 1.0,
+                }
+            } else {
+                FingerTarget::Released
+            },
+            travel_s: 0.0,
+            pressure_s: 0.01,
+            impulse: [0.0; 2],
+        };
+        let damp = |amount: f32| Gesture::Damp {
+            string,
+            amount,
+            time_s: 0.02,
+        };
+        out.push((t - 0.06, finger(semis > 0.0)));
+        out.push((t, damp(0.0)));
+        out.push((
+            t,
+            Gesture::Pluck {
+                string,
+                force: ((vel / 127.0) as f32).powf(p.velocity_curve),
+                pos: p.pluck_pos,
+                angle: p.pluck_angle,
+                load_s: p.pluck_load_s,
+            },
+        ));
+        out.push((t + hold, damp(3.0)));
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(out)
+}
+
+fn render_notes(notes: &[(f64, Gesture)], sr: u32, tail: f64, sets: &[(Param, f64)]) -> Vec<f32> {
+    let mut e = Engine::default();
+    e.prepare(sr as f64);
+    for &(p, v) in sets {
+        e.set_param(p, v);
+    }
+    let end = notes.last().map_or(0.0, |n| n.0) + tail;
+    let mut out = vec![0.0f32; (end * sr as f64) as usize];
+    let mut k = 0;
+    for (b, buf) in out.chunks_mut(16).enumerate() {
+        while k < notes.len() && notes[k].0 * sr as f64 <= (b * 16) as f64 {
+            e.apply_gesture(&notes[k].1);
+            k += 1;
+        }
+        e.process(buf);
+    }
+    out
+}
+
 /// Run the engine over `events` in 64-sample blocks with sample-accurate offsets.
 fn render(events: &[Timed], sr: u32, tail: f64, sets: &[(Param, f64)]) -> Vec<f32> {
     let srf = sr as f64;
@@ -297,6 +366,13 @@ fn run(argv: &[String]) -> Result<(), String> {
         }
         [flag, out] if flag == "--demo-mid" => return write_demo_mid(out),
         _ => {}
+    }
+    if argv.first().is_some_and(|a| a == "--notes") {
+        let args = parse_args(&argv[1..])?;
+        let path = args.input.as_deref().unwrap_or_default();
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let x = render_notes(&read_notes(&text)?, args.sr, args.tail, &args.sets);
+        return write_wav(&args.output, args.sr, &x);
     }
     let args = parse_args(argv)?;
     let events = if args.demo {

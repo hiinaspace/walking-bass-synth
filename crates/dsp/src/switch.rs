@@ -137,10 +137,18 @@ impl Switch {
     fn tick_model(&mut self, m: usize) -> BridgeForce {
         if m == FD {
             let mut f = self.fd.tick();
+            if self.fd.is_coupled() {
+                return f;
+            }
             f.parallel = self.fd_match.tick(f.parallel);
             f
         } else {
-            self.wg.tick()
+            let mut f = self.wg.tick();
+            if self.fd.is_coupled() {
+                // A note above the coupled string's range: engine units back to newtons.
+                f.parallel /= crate::fd::OUT_GAIN;
+            }
+            f
         }
     }
 
@@ -279,6 +287,8 @@ impl Tunable for Switch {
     }
 
     fn select_core(&mut self, index: u32) {
+        // 2 = the finite-difference string coupled to the body.
+        self.fd.set_coupled(index >= 2);
         self.selected = index.min(MODELS - 1);
         if self.fs <= 0.0 {
             self.active = self.want();
@@ -302,6 +312,10 @@ impl StringCore for Switch {
         self.fd.prepare(sample_rate, open_hz);
         self.fd_match.prepare(sample_rate);
         self.reset();
+    }
+
+    fn set_bridge(&mut self, w: [f64; 2]) {
+        self.fd.set_bridge(w);
     }
 
     fn reset(&mut self) {

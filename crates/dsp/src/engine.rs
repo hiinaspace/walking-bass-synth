@@ -2,6 +2,7 @@
 //! body (+ the plucking finger's noise bursts) -> output trim and soft limiter.
 
 use crate::body::{Body, Burst};
+use crate::bridge::Bridge;
 use crate::gesture::{BridgeForce, CoreParam, Gesture, OPEN_HZ, STRINGS, StringCore, Tunable};
 use crate::interp::{InterpParams, Interpreter, MidiEvent, PedalMode};
 use crate::switch::Switch;
@@ -37,8 +38,9 @@ pub enum Param {
     PluckDelay,
     /// Semitones from MIDI key to sounding note, integer -24..=12 (default -12: key 40 = E1).
     Transpose,
-    /// String model for all four strings: 0 = waveguide, 1 = finite difference. Safe to
-    /// change while playing (the old model fades out).
+    /// String model for all four strings: 0 = waveguide, 1 = finite difference (both safe to
+    /// change while playing: the old model fades out), 2 = finite difference coupled to the
+    /// body (changing to or from it cuts the sound).
     Core,
     /// Fingerboard interference 0..1 (finite-difference core only; 0 = no board contact).
     Interference,
@@ -139,6 +141,9 @@ pub struct Engine<C: StringCore + Tunable = Switch> {
     /// String `s` is prepared at `OPEN_HZ[s]`; gestures are routed by their string.
     cores: [C; STRINGS],
     body: Body,
+    /// The body of core 2, which the strings drive and which moves them back.
+    bridge: Bridge,
+    coupled: bool,
     /// One finger-noise burst per string, started by that string's plucks.
     bursts: [Burst; STRINGS],
     sample_rate: f64,
@@ -175,6 +180,8 @@ impl<C: StringCore + Tunable> Engine<C> {
             interp: Interpreter::default(),
             cores,
             body: Body::default(),
+            bridge: Bridge::default(),
+            coupled: false,
             bursts: [Burst::default(); STRINGS],
             sample_rate: 0.0,
             now: 0,
@@ -212,6 +219,7 @@ impl<C: StringCore + Tunable> Engine<C> {
             core.set_core_param(CoreParam::Brightness, DEFAULT_BRIGHTNESS_S);
         }
         self.body.prepare(sample_rate);
+        self.bridge.prepare(sample_rate);
         for (s, b) in self.bursts.iter_mut().enumerate() {
             b.prepare(sample_rate, s);
         }
@@ -225,6 +233,7 @@ impl<C: StringCore + Tunable> Engine<C> {
         self.interp.reset();
         self.cores.iter_mut().for_each(|c| c.reset());
         self.body.reset();
+        self.bridge.reset();
         self.bursts.iter_mut().for_each(Burst::reset);
         self.now = 0;
         self.next_due = None;
@@ -319,7 +328,11 @@ impl<C: StringCore + Tunable> Engine<C> {
                 return;
             }
             Param::Core => {
-                let i = v.round().clamp(0.0, 1.0) as u32;
+                let i = v.round().clamp(0.0, 2.0) as u32;
+                if self.coupled != (i == 2) {
+                    self.coupled = i == 2;
+                    self.bridge.reset();
+                }
                 self.cores.iter_mut().for_each(|c| c.select_core(i));
                 return;
             }
@@ -395,8 +408,20 @@ impl<C: StringCore + Tunable> Engine<C> {
 
             // Fixed summation order, so the output stays deterministic.
             let mut s = 0.0;
-            for c in self.cores.iter_mut() {
-                s += body_drive(c.tick());
+            if self.coupled {
+                let w = self.bridge.displacement();
+                let mut f = [0.0; 2];
+                for c in self.cores.iter_mut() {
+                    c.set_bridge(w);
+                    let b = c.tick();
+                    f[0] += b.normal;
+                    f[1] += b.parallel;
+                }
+                s = self.bridge.tick(f);
+            } else {
+                for c in self.cores.iter_mut() {
+                    s += body_drive(c.tick());
+                }
             }
             let mut noise = 0.0;
             for b in self.bursts.iter_mut() {
@@ -404,7 +429,11 @@ impl<C: StringCore + Tunable> Engine<C> {
             }
             self.body_amt += (self.body_target - self.body_amt) * self.smooth_k;
             self.body.set_amount(self.body_amt);
-            let b = self.body.tick(s, noise);
+            let b = if self.coupled {
+                s + noise
+            } else {
+                self.body.tick(s, noise)
+            };
             // DC blocker.
             let y = b - self.dc_x1 + self.dc_r * self.dc_y1;
             self.dc_x1 = b;
@@ -416,6 +445,7 @@ impl<C: StringCore + Tunable> Engine<C> {
                 self.resets += 1;
                 self.cores.iter_mut().for_each(|c| c.reset());
                 self.body.reset();
+                self.bridge.reset();
                 self.bursts.iter_mut().for_each(Burst::reset);
                 self.dc_x1 = 0.0;
                 self.dc_y1 = 0.0;

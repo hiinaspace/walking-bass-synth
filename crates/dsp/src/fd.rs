@@ -220,6 +220,29 @@ impl CoreMatch {
     }
 }
 
+// ---------------------------------------------------------------------------------------
+// Coupled mode (core 2): two polarisations ending on a bridge that moves with the body.
+
+/// Per string (E, A, D, G): the string's own loss, dB/s: uniform; at 1 kHz (grows as f^2);
+/// added while a finger stops it. From the decay of real partials once the body's share is
+/// taken out (`tools/gates`, `admittance`).
+const OWN_LOSS: [[f64; 3]; 4] = [
+    [2.0, 218.1, 2.0],
+    [3.4, 156.6, 7.4],
+    [2.0, 69.7, 4.1],
+    [2.0, 4.5, 1.0],
+];
+/// Largest `s1` of the coupled string (sets its grid): the E string loses 186 dB/s at 1 kHz.
+pub const COUPLED_S1_CAP: f64 = 6e-3;
+/// Wave speed squared of the parallel polarisation over the normal one: the two see slightly
+/// different end supports at the nut or finger, so their partials beat slowly.
+pub const POL_DETUNE: f64 = 1.006;
+/// Pluck direction from the normal, radians, and how far one pluck strays from it.
+pub const PLUCK_ANGLE: f64 = 0.9;
+pub const PLUCK_ANGLE_VAR: f64 = 0.25;
+/// Pluck point: relative spread from one pluck to the next.
+pub const PLUCK_POS_VAR: f64 = 0.08;
+
 const MAX_IMPULSE: f64 = 4.0;
 const HF_HZ: f64 = 2000.0;
 const LN1000: f64 = 6.907_755_278_982_137; // 3 ln 10: amplitude falls 60 dB at s * T60
@@ -330,10 +353,10 @@ impl Grid {
     }
 
     /// Smallest stable grid spacing for this wave speed (Bilbao, with s1 at its cap).
-    fn h_min(fs: f64, c: f64) -> f64 {
+    fn h_min(fs: f64, c: f64, cap: f64) -> f64 {
         let k = 1.0 / fs;
         let kappa = STIFFNESS_B.sqrt() * c * LENGTH_M / std::f64::consts::PI;
-        let a = c * c * k * k + 4.0 * SIGMA1_CAP * k;
+        let a = c * c * k * k + 4.0 * cap * k;
         ((a + (a * a + 16.0 * kappa * kappa * k * k).sqrt()) / 2.0).sqrt()
     }
 
@@ -813,12 +836,12 @@ fn string_index(open_hz: f64) -> usize {
     best
 }
 
-fn build_calib(fs: f64, open_hz: f64) -> Calib {
+fn build_calib(fs: f64, open_hz: f64, cap: f64) -> Calib {
     let si = string_index(open_hz);
     let [t1, t2] = OPEN_T60[si];
     // Continuum first mode = open_hz, then correct for the grid.
     let mut c = 2.0 * LENGTH_M * open_hz / (1.0 + STIFFNESS_B).sqrt();
-    let mut n = (LENGTH_M / (Grid::h_min(fs, c) * GRID_MARGIN)).floor() as usize;
+    let mut n = (LENGTH_M / (Grid::h_min(fs, c, cap) * GRID_MARGIN)).floor() as usize;
     n = n.max(8);
     let lf_target = open_hz.log2();
     for _ in 0..4 {
@@ -830,7 +853,7 @@ fn build_calib(fs: f64, open_hz: f64) -> Calib {
         let z0 = C64::new(-sig.0 * grid.k, std::f64::consts::TAU * open_hz * grid.k).exp();
         let f = e.iterate(z0, 60).map_or(open_hz, |z| e.freq(z));
         c *= open_hz / f;
-        if grid.h < Grid::h_min(fs, c) {
+        if grid.h < Grid::h_min(fs, c, cap) {
             n -= 1;
         }
     }
@@ -888,24 +911,24 @@ fn build_calib(fs: f64, open_hz: f64) -> Calib {
     }
 }
 
-type CacheEntry = (u64, u64, Arc<Calib>);
+type CacheEntry = ([u64; 3], Arc<Calib>);
 
-/// Calibration for (`fs`, `open_hz`), computed once per process and shared.
-pub fn calibration(fs: f64, open_hz: f64) -> Arc<Calib> {
+/// Calibration for (`fs`, `open_hz`, largest `s1` the grid must carry), computed once per process and shared.
+pub fn calibration(fs: f64, open_hz: f64, cap: f64) -> Arc<Calib> {
     static CACHE: OnceLock<Mutex<Vec<CacheEntry>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    let key = (fs.to_bits(), open_hz.to_bits());
+    let key = [fs, open_hz, cap].map(f64::to_bits);
     if let Ok(c) = cache.lock()
-        && let Some(e) = c.iter().find(|e| (e.0, e.1) == key)
+        && let Some(e) = c.iter().find(|e| e.0 == key)
     {
-        return e.2.clone();
+        return e.1.clone();
     }
-    let cal = Arc::new(build_calib(fs, open_hz));
+    let cal = Arc::new(build_calib(fs, open_hz, cap));
     if let Ok(mut c) = cache.lock() {
-        if let Some(e) = c.iter().find(|e| (e.0, e.1) == key) {
-            return e.2.clone();
+        if let Some(e) = c.iter().find(|e| e.0 == key) {
+            return e.1.clone();
         }
-        c.push((key.0, key.1, cal.clone()));
+        c.push((key, cal.clone()));
     }
     cal
 }
@@ -1204,6 +1227,14 @@ pub struct Fd {
     cal: Option<Arc<Calib>>,
     g: Option<Grid>,
     pol: Pol,
+    /// Coupled mode: `pol` is the normal polarisation, `pol2` the parallel one.
+    coupled: bool,
+    pol2: Pol,
+    /// Direction (normal, parallel) of the current pluck, and its noise state.
+    pluck_uv: [f64; 2],
+    /// Force of the parallel polarisation on the bridge this step, newtons.
+    force2: f64,
+    rng: u64,
 
     // Contact coefficients: stiffness and damping per unit length, and the update's
     // per-point coefficients derived from them and s0.
@@ -1397,8 +1428,38 @@ impl Fd {
         self.cal.as_ref().map_or(0.0, |c| c.x_of_semis(semis))
     }
 
+    /// Turn coupled mode on or off. The string is prepared again when it changes (its grid
+    /// differs), which allocates: not for the audio thread.
+    pub fn set_coupled(&mut self, on: bool) {
+        if on != self.coupled {
+            self.coupled = on;
+            if self.fs > 0.0 {
+                self.prepare(self.fs, self.open_hz);
+            }
+        }
+    }
+
+    pub fn is_coupled(&self) -> bool {
+        self.coupled
+    }
+
+    /// Next pseudo-random value in -1..1 (one pluck differs a little from the next).
+    fn vary(&mut self) -> f64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        (self.rng >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+    }
+
     fn update_losses(&mut self) {
         let Some(g) = self.g else { return };
+        if self.coupled {
+            let [a, b, _] = OWN_LOSS[self.string];
+            self.s0_base = a / self.decay_scale / DB_PER_NEPER;
+            let x = g.xi(std::f64::consts::TAU * 1000.0);
+            self.s1_open = (b / self.bright_scale / DB_PER_NEPER / x).min(COUPLED_S1_CAP);
+            return;
+        }
         let [t1, t2] = OPEN_T60[self.string];
         let (s0, s1) = g.sigmas(
             self.open_hz,
@@ -1410,6 +1471,9 @@ impl Fd {
     }
 
     fn stop_extra_db_s(&self, semis: f64) -> f64 {
+        if self.coupled {
+            return OWN_LOSS[self.string][2] / self.decay_scale;
+        }
         table_at(&STOP_EXTRA_DB_S[self.string], semis) / self.decay_scale
     }
 
@@ -1703,7 +1767,11 @@ impl Fd {
             .filter(|&i| self.contacts[i].on || self.contacts[i].env > 0.0)
             .map_or(0.0, |i| self.contacts[i].env);
         self.s1_prev = self.s1;
-        self.s1 = self.s1_open + (stopped_sigma1(self.s1_open) - self.s1_open) * e_stop;
+        self.s1 = if self.coupled {
+            self.s1_open
+        } else {
+            self.s1_open + (stopped_sigma1(self.s1_open) - self.s1_open) * e_stop
+        };
         // The finger pad holds the string on the board only once the finger has landed and
         // while it does not move (see FINGER_PAD_M).
         let settled = stop.is_some_and(|i| {
@@ -1777,12 +1845,22 @@ impl Fd {
         // 27 ms after a high note on the same string.
         self.strip_snap = true;
         let ls = self.sounding_length();
+        let mut pos = pos;
+        if self.coupled {
+            pos *= 1.0 + PLUCK_POS_VAR * self.vary();
+            let th = PLUCK_ANGLE + PLUCK_ANGLE_VAR * self.vary();
+            self.pluck_uv = [th.cos(), th.sin()];
+        }
         let centre = LENGTH_M - pos * ls;
         // Keep the finger on the sounding segment: off the bridge and clear of the
         // stopping finger's bump.
         let room = (pos * ls).min((1.0 - pos) * ls - grid.width).max(0.0);
         let width = PLUCK_WIDTH_M.min(2.0 * room);
-        let gain_db = table_at(&PLUCK_GAIN_DB[self.string], self.stop_semis());
+        let gain_db = if self.coupled {
+            0.0
+        } else {
+            table_at(&PLUCK_GAIN_DB[self.string], self.stop_semis())
+        };
         let gain = 10f64.powf(gain_db / 20.0);
         let f = &mut self.pluck;
         f.place(grid, centre, width);
@@ -1815,6 +1893,9 @@ impl Fd {
         let a1 = k2 * g.c * g.c;
         let a2 = k2 * g.kappa * g.kappa * ih2;
         let a3 = 2.0 * self.s1 * g.k;
+        if self.coupled {
+            return self.step_coupled(&g, [a1, a2, a3]);
+        }
         self.pol.step(n, ih2, [a1, a2, a3], &self.cmx, &self.idn);
 
         // External forces (implicit-free: added to the explicit right-hand side).
@@ -1846,20 +1927,77 @@ impl Fd {
             self.account_energy(&g);
         }
         self.pol.rotate();
+        self.check_silent();
+        out
+    }
 
+    /// Both polarisations with their bridge ends where the body has them. The force on the
+    /// bridge is the one at the current step, before the update, so string and body exchange
+    /// the same force in the same step. Returns it for the normal polarisation; the parallel
+    /// one is in `force2`.
+    fn step_coupled(&mut self, g: &Grid, a: [f64; 3]) -> f64 {
+        let n = g.n;
+        let ih2 = 1.0 / (g.h * g.h);
+        let a2 = [a[0] * POL_DETUNE, a[1], a[2]];
+        self.pol.step(n, ih2, a, &self.cmx, &self.idn);
+        self.pol2.step(n, ih2, a2, &self.cmx, &self.idn);
+        // What the update's interior terms do to the end point: tension, bending (the string is
+        // hinged there) and the frequency-dependent loss, so no energy appears at the joint.
+        let m = g.rho_a / (g.k * g.k);
+        let end = |p: &Pol, a: [f64; 3]| {
+            let du = (p.u1[n - 1] - p.u1[n]) / g.h;
+            let dv = du - (p.u0[n - 1] - p.u0[n]) / g.h;
+            m * (a[0] * du + a[2] * dv - a[1] * g.h * p.w1[n - 1])
+        };
+        let out = end(&self.pol, a);
+        self.force2 = end(&self.pol2, a2);
+        let fk = g.k * g.k / g.rho_a;
+        let fs = self.fs;
+        let uv = self.pluck_uv;
+        for (f, d) in [
+            (&mut self.pluck, uv),
+            (&mut self.tap, [1.0, 0.0]),
+            (&mut self.pull, [0.3, 0.95]),
+        ] {
+            if !f.active {
+                continue;
+            }
+            let v = f.next(fs) * fk;
+            for j in 0..f.cnt {
+                let l = f.lo + j;
+                let x = v * f.w[j] * self.idn[l];
+                self.pol.u2[l] += d[0] * x;
+                self.pol2.u2[l] += d[1] * x;
+            }
+        }
+        self.pol.rotate();
+        self.pol2.rotate();
+        self.check_silent();
+        out
+    }
+
+    /// Every [`SILENT_CHECK`] steps: stop computing a string at rest, and clear a broken one.
+    fn check_silent(&mut self) {
         self.tick_count = self.tick_count.wrapping_add(1);
         if self.tick_count.is_multiple_of(SILENT_CHECK) {
             let m = self.pol.u1.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-            let m = m.max(self.pol.u0.iter().fold(0.0f64, |m, v| m.max(v.abs())));
+            let mut m = m.max(self.pol.u0.iter().fold(0.0f64, |m, v| m.max(v.abs())));
+            if self.coupled {
+                for u in [&self.pol2.u0, &self.pol2.u1] {
+                    m = u.iter().fold(m, |m, v| m.max(v.abs()));
+                }
+            }
             if !m.is_finite() {
                 // Never expected; keep the core bounded if it happens.
                 self.pol.clear();
+                self.pol2.clear();
                 self.psi = 0.0;
                 self.silent = true;
             } else if m < SILENT_U && !(self.pluck.active || self.tap.active || self.pull.active) {
                 self.quiet_count += 1;
                 if self.quiet_count >= 4 {
                     self.pol.clear();
+                    self.pol2.clear();
                     self.psi = 0.0;
                     self.silent = true;
                     self.quiet_count = 0;
@@ -1868,7 +2006,6 @@ impl Fd {
                 self.quiet_count = 0;
             }
         }
-        out
     }
 
     /// Fingerboard contact and tension modulation on the linear update in `u2`: the scalar
@@ -2151,11 +2288,13 @@ impl StringCore for Fd {
         self.fs = sample_rate;
         self.open_hz = open_hz;
         self.string = string_index(open_hz);
-        let cal = calibration(sample_rate, open_hz);
+        let cap = if self.coupled { COUPLED_S1_CAP } else { SIGMA1_CAP };
+        let cal = calibration(sample_rate, open_hz, cap);
         let g = cal.grid;
         self.g = Some(g);
         self.cal = Some(cal);
         self.pol = Pol::alloc(g.n);
+        self.pol2 = Pol::alloc(g.n);
         self.kk = vec![0.0; g.n + 1];
         self.rr = vec![0.0; g.n + 1];
         self.cmx = vec![0.0; g.n + 1];
@@ -2185,6 +2324,10 @@ impl StringCore for Fd {
 
     fn reset(&mut self) {
         self.pol.clear();
+        self.pol2.clear();
+        self.force2 = 0.0;
+        self.pluck_uv = [PLUCK_ANGLE.cos(), PLUCK_ANGLE.sin()];
+        self.rng = 0x9e37_79b9_7f4a_7c15 ^ (self.string as u64 + 1);
         self.contacts = [Contact::default(); CONTACTS];
         self.shapes = [Shape::default(); CONTACTS];
         self.slot = std::array::from_fn(|i| i);
@@ -2309,7 +2452,28 @@ impl StringCore for Fd {
         }
     }
 
+    fn set_bridge(&mut self, w: [f64; 2]) {
+        if !self.coupled {
+            return;
+        }
+        let Some(g) = self.g else { return };
+        self.pol.u1[g.n] = w[0];
+        self.pol2.u1[g.n] = w[1];
+        // Another string shaking the bridge wakes this one.
+        if self.silent && w[0].abs() + w[1].abs() > 1e3 * SILENT_U {
+            self.silent = false;
+        }
+    }
+
     fn tick(&mut self) -> BridgeForce {
+        if self.coupled {
+            self.force2 = 0.0;
+            let normal = self.step();
+            return BridgeForce {
+                parallel: self.force2,
+                normal,
+            };
+        }
         BridgeForce {
             parallel: self.step() * OUT_GAIN,
             normal: 0.0,

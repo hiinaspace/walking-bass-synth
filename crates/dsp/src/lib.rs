@@ -3,6 +3,8 @@
 //! Pure and deterministic; nothing allocates after `prepare`. See `docs/architecture.md`.
 
 pub mod body;
+pub mod bridge;
+mod bridge_modes;
 pub mod engine;
 pub mod fd;
 pub mod gesture;

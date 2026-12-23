@@ -19,7 +19,7 @@ from refgap import gap_real as R
 from scipy.signal import firwin
 
 from gates.measure import db, decimate, tracks
-from gates.run import OUT, synth_jobs
+from gates.run import OUT, room_noise, synth_jobs
 
 FE = 80.0
 
@@ -87,7 +87,7 @@ def ident(x, fs, f0, noise=None, kmax=12):
 def real(job):
     e, f0, midi = job
     x, fs = R.mono(R.ROOT / e["path"])
-    noise = R.parent_floor(e["parent"])[0] if e["source"] == "iowa" else x[-int(0.3 * fs) :]
+    noise = room_noise(e) if e["source"] == "iowa" else x[-int(0.3 * fs) :]
     s = e.get("string")
     meta = dict(src=e["source"], string=s, layer=e.get("layer"), midi=int(midi), path=e["path"])
     if s in R.OPEN:
@@ -98,7 +98,7 @@ def real(job):
 def synth(job):
     lab, sched, k, v, seg, fs = job
     f0 = 440 * 2 ** ((k - 81) / 12)
-    return [dict(src=lab, key=k, vel=v, midi=k - 12) | r for r in ident(seg, fs, f0)]
+    return [dict(src=lab, sched=sched, key=k, vel=v, midi=k - 12) | r for r in ident(seg, fs, f0)]
 
 
 def main():

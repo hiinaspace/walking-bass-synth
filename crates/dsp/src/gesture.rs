@@ -102,6 +102,11 @@ pub trait StringCore {
     fn tick(&mut self) -> BridgeForce;
     /// Silence the string and clear all state (keeps the preparation).
     fn reset(&mut self);
+    /// Move the string's bridge end, metres (normal, parallel), before the next [`tick`]. Only
+    /// a core that is coupled to the body uses it.
+    ///
+    /// [`tick`]: StringCore::tick
+    fn set_bridge(&mut self, _w: [f64; 2]) {}
 }
 
 /// Tunable knobs of a string core that the engine exposes as parameters. Separate from
