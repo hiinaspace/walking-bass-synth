@@ -1,5 +1,6 @@
 //! Core 2, the string coupled to a moving bridge: bounded and decaying under the hardest use,
-//! exactly silent afterwards, in tune through slides, the same at any block size, and its cost.
+//! exactly silent afterwards, in tune through slides and the same at any block
+//! size. Its cost is in `coupled_cpu.rs`.
 
 mod common;
 use common::*;
@@ -62,6 +63,7 @@ fn full_force_everywhere_stays_bounded_and_dies_away() {
             }
             let x = run(&mut e, 0.05);
             assert!(x.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
+            assert!(rms(&x) > 1e-2, "{fs}: too quiet");
         }
         let mut last = f64::INFINITY;
         for _ in 0..4 {
@@ -75,14 +77,9 @@ fn full_force_everywhere_stays_bounded_and_dies_away() {
 
 #[test]
 fn silence_after_note_off_is_exact_zero() {
-    for (fs, fbi, tmod) in [
-        (48_000.0, 0.8, 0.0),
-        (48_000.0, 1.0, 1.0),
-        (96_000.0, 1.0, 1.0),
-    ] {
+    for (fs, fbi) in [(48_000.0, 0.8), (48_000.0, 1.0), (96_000.0, 1.0)] {
         let mut e = coupled(fs);
         e.set_param(Param::Interference, fbi);
-        e.set_param(Param::TensionMod, tmod);
         for key in [40u8, 47, 55, 62] {
             let on = MidiEvent::NoteOn {
                 channel: 0,
@@ -90,7 +87,7 @@ fn silence_after_note_off_is_exact_zero() {
                 velocity: 1.0,
             };
             e.handle_event(0, on);
-            run(&mut e, 0.4);
+            assert!(rms(&run(&mut e, 0.4)) > 1e-3);
             let off = MidiEvent::NoteOff {
                 channel: 0,
                 key,
@@ -124,7 +121,8 @@ fn slides_land_in_tune() {
             let b = run(&mut e, 1.0);
             for (x, semis) in [(&a, start), (&b, start + 5.0)] {
                 let f = OPEN_HZ[s as usize] * 2f64.powf(semis as f64 / 12.0);
-                let c = cents_off(x, fs, f);
+                assert!(rms(x) > 1e-4);
+                let c = cents_off(x, fs, f, 60);
                 worst = worst.max(c.abs());
                 assert!(c.abs() < 16.0, "string {s} at {semis}: {c:.1} cents");
             }
@@ -133,8 +131,94 @@ fn slides_land_in_tune() {
     eprintln!("worst pitch error {worst:.1} cents");
 }
 
+/// Halfway through a slow slide the pitch is on its way, not at either end.
+#[test]
+fn slides_pass_through_the_middle() {
+    let fs = 48_000.0;
+    let mut e = coupled(fs);
+    e.apply_gesture(&finger(3, 2.0, 0.0));
+    run(&mut e, 0.05);
+    e.apply_gesture(&pluck(3, 0.8));
+    run(&mut e, 0.1);
+    e.apply_gesture(&finger(3, 8.0, 0.8));
+    run(&mut e, 0.35);
+    let x = run(&mut e, 0.1);
+    assert!(rms(&x) > 1e-4);
+    let c = cents_off(&x, fs, OPEN_HZ[3] * 2f64.powf(5.0 / 12.0), 700);
+    assert!(c.abs() < 150.0, "{c:.0} cents from the middle");
+}
+
+/// Choosing core 2 keeps the hand where it is, and leaves nothing of the old core sounding.
+#[test]
+fn switching_keeps_the_finger_and_cuts_the_sound() {
+    let fs = 48_000.0;
+    for from in [0.0, 1.0] {
+        let mut e = engine(fs);
+        e.set_param(Param::Core, from);
+        e.apply_gesture(&finger(1, 7.0, 0.0));
+        e.apply_gesture(&pluck(1, 0.8));
+        assert!(rms(&run(&mut e, 0.3)) > 1e-3);
+        e.set_param(Param::Core, 2.0);
+        assert!(run(&mut e, 0.1).iter().all(|&v| v == 0.0), "from {from}");
+        e.apply_gesture(&pluck(1, 0.6));
+        run(&mut e, 0.15);
+        let x = run(&mut e, 1.0);
+        assert!(rms(&x) > 1e-4);
+        let c = cents_off(&x, fs, OPEN_HZ[1] * 2f64.powf(7.0 / 12.0), 60);
+        assert!(c.abs() < 16.0, "from {from}: {c:.1} cents");
+        // And back: silent until the next pluck.
+        e.set_param(Param::Core, from);
+        assert!(run(&mut e, 0.1).iter().all(|&v| v == 0.0), "to {from}");
+    }
+}
+
+/// The finger's noise is as loud right after a note-off as on a note alone.
+#[test]
+fn a_note_off_does_not_quieten_the_next_pluck() {
+    let click = |off: bool| {
+        let mut e = coupled(48_000.0);
+        let ev = |key, on| match on {
+            true => MidiEvent::NoteOn {
+                channel: 0,
+                key,
+                velocity: 0.8,
+            },
+            false => MidiEvent::NoteOff {
+                channel: 0,
+                key,
+                velocity: 0.5,
+            },
+        };
+        if off {
+            e.handle_event(0, ev(41, true));
+            run(&mut e, 0.4);
+            e.handle_event(0, ev(41, false));
+            run(&mut e, 0.02);
+        }
+        e.handle_event(0, ev(50, true));
+        let x = run(&mut e, 0.06);
+        // Third difference: only the noise is left.
+        let d: Vec<f32> = x
+            .windows(4)
+            .map(|w| w[3] - 3.0 * w[2] + 3.0 * w[1] - w[0])
+            .collect();
+        rms(&d)
+    };
+    let db = 20.0 * (click(true) / click(false)).log10();
+    assert!(db.abs() < 3.0, "{db:.1} dB");
+}
+
+#[test]
+fn reset_stops_the_knock() {
+    let mut e = coupled(48_000.0);
+    e.apply_gesture(&pluck(0, 1.0));
+    e.process(&mut [0.0; 12]);
+    e.reset();
+    assert!(run(&mut e, 0.1).iter().all(|&v| v == 0.0));
+}
+
 /// Fine search for the strongest pitch near `f`, over its first four partials.
-fn cents_off(x: &[f32], fs: f64, f: f64) -> f64 {
+fn cents_off(x: &[f32], fs: f64, f: f64, half_cents: i32) -> f64 {
     let power = |f: f64| {
         let (mut re, mut im) = (0.0, 0.0);
         for (i, &v) in x.iter().enumerate() {
@@ -146,7 +230,7 @@ fn cents_off(x: &[f32], fs: f64, f: f64) -> f64 {
         re * re + im * im
     };
     let (mut best, mut at) = (0.0, 0.0);
-    for i in -60..=60 {
+    for i in -half_cents..=half_cents {
         let c = i as f64 * 0.5;
         let g = f * 2f64.powf(c / 1200.0);
         let p: f64 = (1..=4).map(|k| power(g * k as f64)).sum();
@@ -171,48 +255,7 @@ fn output_does_not_depend_on_block_size() {
         x.chunks_mut(block).for_each(|b| e.process(b));
         x
     };
+    assert!(rms(&go(64)) > 1e-3);
     assert_eq!(go(64), go(1));
     assert_eq!(go(64), go(777));
-}
-
-/// Four strings ringing and sliding, as a share of a 64-sample block. Release builds only.
-#[test]
-fn cpu_share_of_a_block() {
-    if cfg!(debug_assertions) {
-        return;
-    }
-    for (fs, amount, limit) in [
-        (48_000.0, 0.0, 0.30),
-        (48_000.0, 1.0, 0.60),
-        (96_000.0, 0.0, f64::INFINITY),
-        (96_000.0, 1.0, f64::INFINITY),
-    ] {
-        let mut e = coupled(fs);
-        e.set_param(Param::Interference, 0.8 + 0.2 * amount);
-        e.set_param(Param::TensionMod, amount);
-        let (mut total, mut worst, mut n) = (0.0, 0.0f64, 0);
-        let mut buf = [0.0f32; BLOCK];
-        for b in 0..(4.0 * fs / BLOCK as f64) as usize {
-            if b.is_multiple_of((0.3 * fs / BLOCK as f64) as usize) {
-                for s in 0..4 {
-                    e.apply_gesture(&finger(s, 2.0 + (b % 7) as f32, 0.2));
-                    e.apply_gesture(&pluck(s, 0.9));
-                }
-            }
-            let t = std::time::Instant::now();
-            e.process(&mut buf);
-            let t = t.elapsed().as_secs_f64();
-            total += t;
-            worst = worst.max(t);
-            n += 1;
-        }
-        let block = BLOCK as f64 / fs;
-        let share = total / n as f64 / block;
-        eprintln!(
-            "coupled, {fs} Hz, contact {amount}: mean {:.1}% of a block, worst {:.1}%",
-            100.0 * share,
-            100.0 * worst / block
-        );
-        assert!(share < limit);
-    }
 }

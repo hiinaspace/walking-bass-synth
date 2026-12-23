@@ -288,8 +288,23 @@ impl Tunable for Switch {
 
     fn select_core(&mut self, index: u32) {
         // 2 = the finite-difference string coupled to the body.
+        let cut = self.fs > 0.0 && self.fd.is_coupled() != (index >= 2);
         self.fd.set_coupled(index >= 2);
         self.selected = index.min(MODELS - 1);
+        if cut {
+            // The string's grid changed: start both models afresh with the hand where it is.
+            self.wg.reset();
+            self.fd.reset();
+            self.fd_match.reset();
+            self.active = self.want();
+            let a = self.active as usize;
+            self.pos = [0; 2];
+            self.running = [false; 2];
+            self.pos[a] = self.fade_n;
+            self.running[a] = true;
+            self.fd_stale = false;
+            self.replay(a, None, false);
+        }
         if self.fs <= 0.0 {
             self.active = self.want();
         }

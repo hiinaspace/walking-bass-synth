@@ -102,7 +102,11 @@ impl Bridge {
             self.q1[i] = q;
         }
         // A body this still is at rest: end the tail instead of going denormal.
-        if w0.abs() + w1.abs() < 1e-18 && force == [0.0; 2] && self.lp.abs() < 1e-18 {
+        if w0.abs() + w1.abs() < 1e-18
+            && force == [0.0; 2]
+            && self.lp.abs() < 1e-18
+            && self.q1.iter().chain(&self.q0).all(|q| q.abs() < 1e-18)
+        {
             self.reset();
             return 0.0;
         }

@@ -218,15 +218,21 @@ The first round-5 build failed its check. This section describes the second buil
 
 **Losses.** `OWN_LOSS` holds each string's own damping, fitted in a closed loop (render, measure, correct). What the bridge takes comes on top of it. The two polarisations differ by `POL_DETUNE` and by their losses, which gives the beating and the fast-then-slow decay.
 
-**Contact.** The fingerboard acts on the normal polarisation at `COUPLED_GAP_SCALE` of the real clearance, against 1% in core 1. It adds buzz to hard notes and does not cause the beating. `fbi` moves it over `COUPLED_FBI_OCTAVES`; `tmod` works as in core 1 and is off by default.
+**Contact.** The fingerboard acts on the normal polarisation at `COUPLED_GAP_SCALE` of the real clearance, against 1% in core 1. It adds buzz to hard notes and does not cause the beating. `fbi` moves it over `COUPLED_FBI_OCTAVES`; at full, hard notes brighten late more often than the real bass does. `tmod` does nothing here: the bridge would have to feel the added tension.
+
+**Pluck noise.** The same burst as the other cores, proportional to force, and without core 1's 20 dB dip after a note-off. That dip is SWAM's, and in a walking line it removed the finger noise from nearly every note.
+
+**Pitch.** On a rigid bridge the string is within 1 cent. The moving bridge pulls notes near a body resonance, by up to 17 cents (string A, semitone 15); the recorded bass scatters by -14 to +33. The 3-cent rule does not apply to this core.
+
+**Controls that do nothing here:** body amount and tension modulation.
 
 **Level.** `COUPLED_GAIN_DB` evens the notes two thirds of the way to equal loudness.
 
 **What is not shown.**
 - The gate numbers were used to set the constants, so passing them is not independent evidence. One bass, one player, one room.
 - Fits of decay shape to held-out pitches did not favour body coupling or two polarisations over smooth losses. The case for coupling is the fast-decaying partials at fixed frequencies.
-- CPU was measured on a busy machine: about 27% of a 64-sample block at 48 kHz, 34% with full contact and tension, and 74% and 98% at 96 kHz. Single blocks exceeded 100%. Treat 96 kHz as unsupported until that is measured on an idle machine.
-- Choosing core 2 while playing allocates once on the audio thread.
+- CPU was measured on a busy machine: about 28% of a 64-sample block at 48 kHz and 80% at 96 kHz. Single blocks exceeded 100%. Treat 96 kHz as unsupported until that is measured on an idle machine.
+- Choosing or leaving core 2 while playing cuts the sound and allocates on the audio thread.
 
 ## Engine (`dsp::engine`)
 

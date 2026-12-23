@@ -245,6 +245,7 @@ impl<C: StringCore + Tunable> Engine<C> {
         self.body.reset();
         self.bridge.reset();
         self.bursts.iter_mut().for_each(Burst::reset);
+        self.knock = (0, 0.0);
         self.now = 0;
         self.next_due = None;
         self.n_pending = 0;
@@ -348,8 +349,14 @@ impl<C: StringCore + Tunable> Engine<C> {
             Param::Core => {
                 let i = v.round().clamp(0.0, 2.0) as u32;
                 if self.coupled != (i == 2) {
+                    // A cut, not a fade: the two kinds of core do not share a body.
                     self.coupled = i == 2;
                     self.bridge.reset();
+                    self.body.reset();
+                    self.bursts.iter_mut().for_each(Burst::reset);
+                    self.knock = (0, 0.0);
+                    self.dc_x1 = 0.0;
+                    self.dc_y1 = 0.0;
                 }
                 self.cores.iter_mut().for_each(|c| c.select_core(i));
                 return;
@@ -476,6 +483,7 @@ impl<C: StringCore + Tunable> Engine<C> {
                 self.body.reset();
                 self.bridge.reset();
                 self.bursts.iter_mut().for_each(Burst::reset);
+                self.knock = (0, 0.0);
                 self.dc_x1 = 0.0;
                 self.dc_y1 = 0.0;
                 v = 0.0;

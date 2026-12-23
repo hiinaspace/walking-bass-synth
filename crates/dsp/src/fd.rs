@@ -260,8 +260,8 @@ const COUPLED_GAIN_DB: [[f64; 25]; 4] = [
 /// The coupled string's clearance over the board against the real one at the default
 /// interference, and how many octaves the control moves it. Contact adds buzz to hard notes and
 /// is not what makes notes beat, so they beat the same at every force.
-const COUPLED_GAP_SCALE: f64 = 0.08;
-const COUPLED_FBI_OCTAVES: f64 = 8.0;
+const COUPLED_GAP_SCALE: f64 = 0.15;
+const COUPLED_FBI_OCTAVES: f64 = 14.0;
 /// Release time added to [`PLUCK_RELEASE_S`] at zero force.
 pub const SOFT_RELEASE_S: f64 = 0.0012;
 /// Pluck point: relative spread from one pluck to the next.
@@ -2026,8 +2026,9 @@ impl Fd {
                 self.pol2.u2[l] += d[1] * x;
             }
         }
-        // The board is under the normal polarisation; tension modulation is taken from it too.
-        if self.gap_m.is_finite() || self.tmod > 0.0 {
+        // The board is under the normal polarisation. No tension modulation here: the bridge
+        // would have to feel the added tension.
+        if self.gap_m.is_finite() {
             self.nonlinear(g);
         }
         self.pol.rotate();
@@ -2127,7 +2128,11 @@ impl Fd {
             }
             v *= h * kb / (BOARD_ALPHA + 1.0);
         }
-        let ea = TM_EA_MAX_N * self.tmod;
+        let ea = if self.coupled {
+            0.0
+        } else {
+            TM_EA_MAX_N * self.tmod
+        };
         let mut tmc = 0.0;
         if ea > 0.0 {
             // Kirchhoff-Carrier: dT = EA / (2 L) int u_x^2, V = EA / (8 L) (int u_x^2)^2.
@@ -2341,6 +2346,10 @@ impl Tunable for Fd {
     }
 
     fn burst_gain(&self, since_note_off_s: f64) -> f64 {
+        if self.coupled {
+            // The real bass's finger is as loud in a line as alone; the dip below is SWAM's.
+            return BURST_GAIN;
+        }
         // Lowered by BURST_OFF_DB right after a note-off, back to full over BURST_OFF_S.
         let r = (since_note_off_s / BURST_OFF_S).clamp(0.0, 1.0);
         let r = if r.is_nan() { 1.0 } else { r };
@@ -2532,8 +2541,14 @@ impl StringCore for Fd {
             return;
         }
         let Some(g) = self.g else { return };
-        self.pol.u1[g.n] = w[0];
-        self.pol2.u1[g.n] = w[1];
+        for (p, w) in [(&mut self.pol, w[0]), (&mut self.pol2, w[1])] {
+            if self.silent {
+                // Asleep, the string still follows its end, so it wakes without a jump.
+                p.u0[g.n] = p.u1[g.n];
+                p.w0[g.n - 1] = p.u0[g.n] / (g.h * g.h);
+            }
+            p.u1[g.n] = w;
+        }
         // Another string shaking the bridge wakes this one.
         if self.silent && w[0].abs() + w[1].abs() > 10.0 * COUPLED_SILENT_U {
             self.silent = false;
@@ -2573,6 +2588,119 @@ mod coupled_tests {
             v += c2 * (p.u1[l + 1] - p.u1[l]) * (p.u0[l + 1] - p.u0[l]) / (g.h * g.h);
         }
         0.5 * g.rho_a * g.h * (t + v)
+    }
+
+    /// With the string's losses on and the body's off, the total never rises.
+    #[test]
+    fn losses_only_take_energy() {
+        let fs = 48_000.0;
+        for (s, &hz) in OPEN_HZ.iter().enumerate() {
+            let mut c = Fd::new();
+            c.set_coupled(true);
+            c.prepare(fs, hz);
+            let mut b = Bridge::default();
+            b.prepare(fs);
+            b.make_lossless();
+            c.gesture(&Gesture::Pluck {
+                string: s as u8,
+                force: 0.3,
+                pos: 0.15,
+                angle: 0.0,
+                load_s: 0.005,
+            });
+            c.gap_m = f64::INFINITY;
+            let (mut first, mut last) = (0.0, f64::INFINITY);
+            for i in 0..(0.5 * fs) as usize {
+                let f = c.tick();
+                b.tick([f.normal, f.parallel]);
+                c.set_bridge(b.displacement());
+                if i < (0.05 * fs) as usize {
+                    continue;
+                }
+                let g = c.g.unwrap();
+                let c2 = g.c * g.c;
+                let e =
+                    energy(&g, &c.pol, c2) + energy(&g, &c.pol2, c2 / POL_DETUNE) + b.energy(fs);
+                assert!(
+                    e <= last * (1.0 + 1e-9),
+                    "string {s}, step {i}: {last} to {e}"
+                );
+                if first == 0.0 {
+                    first = e;
+                }
+                last = e;
+            }
+            assert!(last < 0.9 * first, "string {s}: nothing was lost");
+        }
+    }
+
+    /// On a rigid bridge the string is in tune; the moving one pulls notes near a body
+    /// resonance, by less than the recorded bass scatters (-14 to +33 cents).
+    #[test]
+    fn only_the_body_pulls_the_pitch() {
+        let fs = 48_000.0;
+        for semis in [5.0f32, 8.0, 9.0, 10.0, 11.0, 12.0, 15.0] {
+            let mut r = vec![];
+            for rigid in [true, false] {
+                let mut c = Fd::new();
+                c.set_coupled(true);
+                c.prepare(fs, OPEN_HZ[1]);
+                let mut b = Bridge::default();
+                b.prepare(fs);
+                c.gesture(&Gesture::Finger {
+                    string: 1,
+                    finger: 0,
+                    target: FingerTarget::Contact {
+                        semis,
+                        pressure: 1.0,
+                    },
+                    travel_s: 0.0,
+                    pressure_s: 0.005,
+                    impulse: [0.0; 2],
+                });
+                for _ in 0..2400 {
+                    c.tick();
+                }
+                c.gesture(&Gesture::Pluck {
+                    string: 1,
+                    force: 0.6,
+                    pos: 0.15,
+                    angle: 0.0,
+                    load_s: 0.005,
+                });
+                let mut x = vec![];
+                for i in 0..60_000 {
+                    let f = c.tick();
+                    b.tick([f.normal, f.parallel]);
+                    if !rigid {
+                        c.set_bridge(b.displacement());
+                    }
+                    if i > 9600 {
+                        x.push(f.parallel);
+                    }
+                }
+                let f0 = OPEN_HZ[1] * 2f64.powf(semis as f64 / 12.0);
+                let mut best = (0.0, 0.0);
+                for k in -120..=120 {
+                    let c = k as f64 * 0.25;
+                    let w = std::f64::consts::TAU * f0 * 2f64.powf(c / 1200.0) / fs;
+                    let (mut re, mut im) = (0.0, 0.0);
+                    for (i, v) in x.iter().enumerate() {
+                        let h =
+                            0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / x.len() as f64).cos();
+                        re += v * h * (w * i as f64).cos();
+                        im += v * h * (w * i as f64).sin();
+                    }
+                    let p = re * re + im * im;
+                    if p > best.0 {
+                        best = (p, c);
+                    }
+                }
+                r.push(best.1);
+            }
+            assert!(r[0].abs() < 1.0, "A+{semis}, rigid: {:.1} cents", r[0]);
+            assert!(r[1].abs() < 20.0, "A+{semis}, coupled: {:.1} cents", r[1]);
+        }
     }
 
     /// Without losses, string and body only trade energy: the joint neither makes nor eats it.
