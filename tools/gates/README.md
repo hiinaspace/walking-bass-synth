@@ -11,6 +11,18 @@ real plucked notes and on renders. Audio and results live in `cache/r6/gates/` (
 6. `python -m gates.identify real <label> ...`: every partial as one or two damped sinusoids.
 7. `python -m gates.plots`: partial decay against frequency, and spectrograms of one hard note.
 
+8. `python -m gates.stats <label> ...`: the main report. Late brightening and ripple by dynamic,
+   decay level, tilt, wander, knee, open against stopped. Needs `<label>-notes{45,80,115}.wav`,
+   rendered with `render --notes midi/notes<v>.txt`, which names the string (the player never
+   plays open A, D or G).
+9. `python -m gates.attack <label> ...`: attack, early pitch and click.
+10. `python -m gates.bodytable ...`: writes `crates/dsp/src/bridge_modes.rs`.
+11. `python -m gates.line`: the walking line as MIDI, and assembled from recorded notes.
+
+Core 2's constants were set by a closed loop on these numbers. The script is `gates/tune.py` in
+commit f0da574. It cannot run as it stands: it set the constants through debug hooks in the core
+that were never committed.
+
 Run each with `uv run --project tools/gates` from the repository root.
 
 What they showed on 2026-12-23: partial ripple on the real bass is there at every dynamic, open
