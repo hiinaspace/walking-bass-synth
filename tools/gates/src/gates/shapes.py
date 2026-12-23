@@ -35,24 +35,32 @@ OFF = np.arange(-107, 107) * DF
 EPS = 6.0
 
 
-def one(job):
-    e, f0, midi = job
-    x, fs = R.mono(R.ROOT / e["path"])
-    tr = tracks(x, fs, f0, room_noise(e))
+def partial_tracks(x, fs, f0, noise):
+    """(dB tracks at TT down to 10 dB over the noise, start levels at 40-90 ms or the noise if
+    that is higher, strongest start level over its noise, f0, B)."""
+    tr = tracks(x, fs, f0, noise)
     n = min(K, len(tr["f"]))
-    y = np.full((K, len(TT)), np.nan)
+    y, st, sn = np.full((K, len(TT)), np.nan), np.full(K, np.nan), np.full(K, np.nan)
     for k in range(n):
         p, nz = tr["p"][k], tr["noise"][k]
         i = np.round(TT / 0.005).astype(int)
         i = i[i < len(p)]
-        bad = np.nonzero(p[int(0.04 / 0.005) :] < 10 * nz)[0]
+        a = max(p[8:18].mean(), nz)
+        st[k], sn[k] = 10 * np.log10(a), 10 * np.log10(a / nz)
+        bad = np.nonzero(p[8:] < 10 * nz)[0]
         end = bad[0] * 0.005 + 0.04 if len(bad) else 9.0
-        v = 10 * np.log10(np.maximum(p[i], 1e-30))
         m = TT[: len(i)] < end
         if m.sum() >= 8:
-            y[k, : len(i)] = np.where(m, v, np.nan)
+            y[k, : len(i)] = np.where(m, 10 * np.log10(np.maximum(p[i], 1e-30)), np.nan)
+    return y, st, float(sn[np.nanargmax(st)]), tr["f0"], tr["b"]
+
+
+def one(job):
+    e, f0, midi = job
+    x, fs = R.mono(R.ROOT / e["path"])
+    y, st, sn, f, b = partial_tracks(x, fs, f0, room_noise(e))
     s = "EADG".index(e["string"])
-    return s, int(midi) - R.OPEN[e["string"]], e["layer"], tr["f0"], tr["b"], y
+    return s, int(midi) - R.OPEN[e["string"]], e["layer"], f, b, y, st, sn
 
 
 def data():
@@ -61,6 +69,8 @@ def data():
     jobs.sort(key=lambda t: t[0]["parent"])
     with ProcessPoolExecutor(2) as ex:
         r = list(ex.map(one, jobs, chunksize=8))
+    e = next(j[0] for j in jobs if not R.parent_floor(j[0]["parent"])[1])
+    np.savez(OUT / "room.npz", x=room_noise(e), fs=R.mono(R.ROOT / e["parent"])[1])
     keys = sorted({(a[0], a[1]) for a in r})
     idx = [keys.index((a[0], a[1])) for a in r]
     f0 = [np.median([a[3] for a in r if (a[0], a[1]) == k]) for k in keys]
@@ -73,6 +83,8 @@ def data():
         b=b,
         y=np.array([a[5] for a in r]),
         layer=np.array([a[2] for a in r]),
+        start=np.array([a[6] for a in r]),
+        snr=np.array([a[7] for a in r]),
     )
     print(len(r), "takes", len(keys), "pitches")
 

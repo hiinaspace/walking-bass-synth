@@ -102,6 +102,17 @@ def late_bright(tr: dict) -> tuple[float, float]:
     return float(b[la].max() - b[e].max()), float(t[la][np.argmax(b[la])])
 
 
+def late_parts(tr: dict) -> tuple[float, float]:
+    """The same comparison for the upper and the lower partials' own power, dB: tells treble
+    coming back (upper > 0) from bass falling away (lower far below 0)."""
+    t, p = tr["t"], np.where(tr["good"], tr["p"], 0.0)
+    e, la = t <= 0.07, (t >= 0.1) & (t < 0.5)
+    if not e.any() or not la.any():
+        return float("nan"), float("nan")
+    v = [smooth(db(q.sum(0)), 5) for q in (p[4:], p[:4])]
+    return float(v[0][la].max() - v[0][e].max()), float(v[1][la].max() - v[1][e].max())
+
+
 def smooth_decay(t, y):
     """Best two-exponential decay (amplitudes and rates free and positive) through dB values y."""
 
@@ -161,6 +172,7 @@ def measure(x: np.ndarray, fs: int, f0: float, noise: np.ndarray | None = None) 
     t, p, g = tr["t"], tr["p"], tr["good"]
     out = dict(f0=tr["f0"], B=tr["b"], onset=tr["onset"], dur=float(t[-1]) if len(t) else 0.0)
     out["late_bright_db"], out["late_t"] = late_bright(tr)
+    out["late_hi_db"], out["late_lo_db"] = late_parts(tr)
     out |= ripple(tr)
     nlo, nhi = tr["noise"][:3].sum(), tr["noise"][3:12].sum()
     lo, hi = p[:3].sum(0), p[3:12].sum(0)

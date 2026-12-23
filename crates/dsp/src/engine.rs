@@ -132,6 +132,11 @@ fn body_drive(f: BridgeForce) -> f64 {
     f.parallel + BODY_NORMAL_WEIGHT * f.normal
 }
 
+/// Knock of a full-force pluck on the bridge (core 2): one sine cycle, newtons and seconds. The
+/// recordings have a burst at 200 Hz to 2.5 kHz that is gone by 60 ms and is no partial.
+const KNOCK_N: f64 = 1.0;
+const KNOCK_S: f64 = 0.001;
+
 /// Interpreter + one string core per string + body. No allocation after [`Engine::prepare`].
 ///
 /// Generic over the core type: everything core-specific goes through [`StringCore`] and
@@ -143,6 +148,8 @@ pub struct Engine<C: StringCore + Tunable = Switch> {
     body: Body,
     /// The body of core 2, which the strings drive and which moves them back.
     bridge: Bridge,
+    /// The knock now sounding: samples since it began, pluck force.
+    knock: (u32, f64),
     coupled: bool,
     /// One finger-noise burst per string, started by that string's plucks.
     bursts: [Burst; STRINGS],
@@ -181,6 +188,7 @@ impl<C: StringCore + Tunable> Engine<C> {
             cores,
             body: Body::default(),
             bridge: Bridge::default(),
+            knock: (0, 0.0),
             coupled: false,
             bursts: [Burst::default(); STRINGS],
             sample_rate: 0.0,
@@ -270,7 +278,15 @@ impl<C: StringCore + Tunable> Engine<C> {
                 let since = self.last_off.map_or(f64::INFINITY, |t| {
                     self.now.saturating_sub(t) as f64 / self.sample_rate.max(1.0)
                 });
-                self.bursts[s].start_with_gain(force as f64, c.burst_gain(since));
+                let mut gain = c.burst_gain(since);
+                if self.coupled {
+                    // The click follows the note's level (the burst's own law is steeper).
+                    gain *= (force as f64)
+                        .max(1e-3)
+                        .powf(1.0 - crate::body::BURST_FORCE_EXP);
+                    self.knock = (0, force as f64);
+                }
+                self.bursts[s].start_with_gain(force as f64, gain);
             }
         }
     }
@@ -416,6 +432,17 @@ impl<C: StringCore + Tunable> Engine<C> {
                     let b = c.tick();
                     f[0] += b.normal;
                     f[1] += b.parallel;
+                }
+                // The hand's knock on the bridge as the string leaves the finger.
+                let (t, a) = &mut self.knock;
+                if *a > 0.0 {
+                    let x = *t as f64 / (KNOCK_S * self.sample_rate);
+                    if x < 1.0 {
+                        f[0] += KNOCK_N * *a * (std::f64::consts::TAU * x).sin();
+                        *t += 1;
+                    } else {
+                        *a = 0.0;
+                    }
                 }
                 s = self.bridge.tick(f);
             } else {

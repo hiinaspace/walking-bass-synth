@@ -16,6 +16,10 @@ use crate::bridge_modes::BRIDGE_MODES;
 
 const N: usize = BRIDGE_MODES.len();
 
+/// One-pole low-pass on the sound: the recordings fall faster above the main resonances than
+/// the modes' summed acceleration does.
+pub const OUT_LP_HZ: f64 = 400.0;
+
 /// Radiated acceleration to engine units (level only).
 pub const RADIATION_GAIN: f64 = 0.02;
 
@@ -31,6 +35,8 @@ pub struct Bridge {
     q1: [f64; N],
     q0: [f64; N],
     w: [f64; 2],
+    lp: f64,
+    lp_k: f64,
 }
 
 impl Default for Bridge {
@@ -44,6 +50,8 @@ impl Default for Bridge {
             q1: [0.0; N],
             q0: [0.0; N],
             w: [0.0; 2],
+            lp: 0.0,
+            lp_k: 0.0,
         }
     }
 }
@@ -51,6 +59,7 @@ impl Default for Bridge {
 impl Bridge {
     pub fn prepare(&mut self, fs: f64) {
         let k = 1.0 / fs;
+        self.lp_k = 1.0 - (-std::f64::consts::TAU * OUT_LP_HZ * k).exp();
         for (i, &[f, q, m, th, rad]) in BRIDGE_MODES.iter().enumerate() {
             let w = std::f64::consts::TAU * f;
             let al = w / (2.0 * q);
@@ -70,6 +79,7 @@ impl Bridge {
         self.q1 = [0.0; N];
         self.q0 = [0.0; N];
         self.w = [0.0; 2];
+        self.lp = 0.0;
     }
 
     /// Bridge displacement now, metres: (normal, parallel).
@@ -92,11 +102,36 @@ impl Bridge {
             self.q1[i] = q;
         }
         // A body this still is at rest: end the tail instead of going denormal.
-        if w0.abs() + w1.abs() < 1e-18 && force == [0.0; 2] && out.abs() < 1e-18 {
+        if w0.abs() + w1.abs() < 1e-18 && force == [0.0; 2] && self.lp.abs() < 1e-18 {
             self.reset();
             return 0.0;
         }
         self.w = [w0, w1];
-        out
+        self.lp += (out - self.lp) * self.lp_k;
+        self.lp
+    }
+}
+
+#[cfg(test)]
+impl Bridge {
+    /// Take every mode's damping away.
+    pub fn make_lossless(&mut self) {
+        for (a, b) in self.a.iter_mut().zip(self.b.iter_mut()) {
+            *a /= b.sqrt();
+            *b = 1.0;
+        }
+    }
+
+    /// Discrete energy of the modes, joules (exactly conserved without damping and force).
+    pub fn energy(&self, fs: f64) -> f64 {
+        let k = 1.0 / fs;
+        (0..N)
+            .filter(|&i| self.c[i] > 0.0)
+            .map(|i| {
+                let m = k * k / self.c[i];
+                let v = (self.q1[i] - self.q0[i]) / k;
+                0.5 * m * (v * v + (2.0 - self.a[i]) / (k * k) * self.q1[i] * self.q0[i])
+            })
+            .sum()
     }
 }

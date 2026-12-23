@@ -227,19 +227,29 @@ impl CoreMatch {
 /// added while a finger stops it. From the decay of real partials once the body's share is
 /// taken out (`tools/gates`, `admittance`).
 const OWN_LOSS: [[f64; 3]; 4] = [
-    [2.0, 218.1, 2.0],
-    [3.4, 156.6, 7.4],
-    [2.0, 69.7, 4.1],
-    [2.0, 4.5, 1.0],
+    [4.5, 741.4, 7.6],
+    [9.5, 687.0, 10.4],
+    [10.5, 137.6, 4.2],
+    [16.0, 4.1, 1.4],
 ];
-/// Largest `s1` of the coupled string (sets its grid): the E string loses 186 dB/s at 1 kHz.
-pub const COUPLED_S1_CAP: f64 = 6e-3;
-/// Wave speed squared of the parallel polarisation over the normal one: the two see slightly
-/// different end supports at the nut or finger, so their partials beat slowly.
-pub const POL_DETUNE: f64 = 1.006;
+/// Those losses for each polarisation, (uniform, frequency-dependent): the one normal to the
+/// top plate loses more, so notes fall fast and then slowly.
+const NORMAL_LOSS: [f64; 2] = [1.6, 1.4];
+const PARALLEL_LOSS: [f64; 2] = [0.5, 0.5];
+/// Finger damping of the coupled string over [`FINGER_R`]: real stopped notes lose hardly more
+/// treble than open ones.
+const COUPLED_FINGER: f64 = 0.3;
+/// Largest `s1` of the coupled string (sets its grid): set by the E string's loss at 1 kHz.
+pub const COUPLED_S1_CAP: f64 = 1.4e-2;
+/// Wave speed squared of the normal polarisation over the parallel one: the two see slightly
+/// different end supports at the nut or finger, so their partials beat slowly. The normal one
+/// dies first, so a note starts a few cents sharp and settles, as the recordings do.
+pub const POL_DETUNE: f64 = 1.012;
 /// Pluck direction from the normal, radians, and how far one pluck strays from it.
-pub const PLUCK_ANGLE: f64 = 0.9;
+pub const PLUCK_ANGLE: f64 = 0.8;
 pub const PLUCK_ANGLE_VAR: f64 = 0.25;
+/// Release time added to [`PLUCK_RELEASE_S`] at zero force.
+pub const SOFT_RELEASE_S: f64 = 0.0012;
 /// Pluck point: relative spread from one pluck to the next.
 pub const PLUCK_POS_VAR: f64 = 0.08;
 
@@ -311,6 +321,8 @@ const GHOST_RATE_DB_S: f64 = 600.0;
 /// Below this displacement everywhere (metres), with nothing driving it, the string is silent.
 const SILENT_U: f64 = 1e-12;
 const SILENT_CHECK: u32 = 64;
+/// The same for the coupled string (metres; near -170 dBFS): it has no late nonlinearity.
+const COUPLED_SILENT_U: f64 = 1e-10;
 /// The smoothed uniform loss is applied to the grid every this many samples.
 const S0_EVERY: u32 = 16;
 const MAX_FORCE_PTS: usize = 48;
@@ -1229,6 +1241,8 @@ pub struct Fd {
     pol: Pol,
     /// Coupled mode: `pol` is the normal polarisation, `pol2` the parallel one.
     coupled: bool,
+    /// Uniform loss of the normal polarisation above the parallel one's, 1/s.
+    s0_normal: f64,
     pol2: Pol,
     /// Direction (normal, parallel) of the current pluck, and its noise state.
     pluck_uv: [f64; 2],
@@ -1455,9 +1469,12 @@ impl Fd {
         let Some(g) = self.g else { return };
         if self.coupled {
             let [a, b, _] = OWN_LOSS[self.string];
-            self.s0_base = a / self.decay_scale / DB_PER_NEPER;
+            self.s0_base = PARALLEL_LOSS[0] * a / self.decay_scale / DB_PER_NEPER;
+            self.s0_normal =
+                (NORMAL_LOSS[0] - PARALLEL_LOSS[0]) * a / self.decay_scale / DB_PER_NEPER;
             let x = g.xi(std::f64::consts::TAU * 1000.0);
-            self.s1_open = (b / self.bright_scale / DB_PER_NEPER / x).min(COUPLED_S1_CAP);
+            self.s1_open =
+                (b / self.bright_scale / DB_PER_NEPER / x).min(COUPLED_S1_CAP / NORMAL_LOSS[1]);
             return;
         }
         let [t1, t2] = OPEN_T60[self.string];
@@ -1752,7 +1769,8 @@ impl Fd {
         }
         if hi >= lo {
             let ck = g.k * g.k / (2.0 * g.rho_a);
-            let cr = g.k / (2.0 * g.rho_a);
+            let soft = if self.coupled { COUPLED_FINGER } else { 1.0 };
+            let cr = soft * g.k / (2.0 * g.rho_a);
             let sk = self.s0_used * g.k;
             for l in lo..=hi {
                 let a = self.kk[l] * ck;
@@ -1867,7 +1885,13 @@ impl Fd {
         f.kind = ForceKind::Pluck;
         f.amp = PLUCK_MAX_N * force * gain;
         f.n_up = ((load * self.fs).round() as u32).max(1);
-        f.n_down = ((PLUCK_RELEASE_S * self.fs).round() as u32).max(1);
+        // A soft pluck lets the string go more slowly, which is what makes it darker.
+        let release = if self.coupled {
+            SOFT_RELEASE_S * (1.0 - force.clamp(0.0, 1.0).sqrt()) + PLUCK_RELEASE_S
+        } else {
+            PLUCK_RELEASE_S
+        };
+        f.n_down = ((release * self.fs).round() as u32).max(1);
         f.t = 0;
         f.active = force > 0.0;
     }
@@ -1938,8 +1962,18 @@ impl Fd {
     fn step_coupled(&mut self, g: &Grid, a: [f64; 3]) -> f64 {
         let n = g.n;
         let ih2 = 1.0 / (g.h * g.h);
-        let a2 = [a[0] * POL_DETUNE, a[1], a[2]];
+        let a2 = [a[0] / POL_DETUNE, a[1], a[2] * PARALLEL_LOSS[1]];
+        let a = [a[0], a[1], a[2] * NORMAL_LOSS[1]];
         self.pol.step(n, ih2, a, &self.cmx, &self.idn);
+        // The normal polarisation's extra uniform loss.
+        let e = self.s0_normal * g.k;
+        for ((u2, &u0), &d) in self.pol.u2[1..n]
+            .iter_mut()
+            .zip(&self.pol.u0[1..n])
+            .zip(&self.idn[1..n])
+        {
+            *u2 = (*u2 + e * d * u0) / (1.0 + e * d);
+        }
         self.pol2.step(n, ih2, a2, &self.cmx, &self.idn);
         // What the update's interior terms do to the end point: tension, bending (the string is
         // hinged there) and the frequency-dependent loss, so no energy appears at the joint.
@@ -1987,13 +2021,18 @@ impl Fd {
                     m = u.iter().fold(m, |m, v| m.max(v.abs()));
                 }
             }
+            let quiet = if self.coupled {
+                COUPLED_SILENT_U
+            } else {
+                SILENT_U
+            };
             if !m.is_finite() {
                 // Never expected; keep the core bounded if it happens.
                 self.pol.clear();
                 self.pol2.clear();
                 self.psi = 0.0;
                 self.silent = true;
-            } else if m < SILENT_U && !(self.pluck.active || self.tap.active || self.pull.active) {
+            } else if m < quiet && !(self.pluck.active || self.tap.active || self.pull.active) {
                 self.quiet_count += 1;
                 if self.quiet_count >= 4 {
                     self.pol.clear();
@@ -2288,8 +2327,18 @@ impl StringCore for Fd {
         self.fs = sample_rate;
         self.open_hz = open_hz;
         self.string = string_index(open_hz);
-        let cap = if self.coupled { COUPLED_S1_CAP } else { SIGMA1_CAP };
-        let cal = calibration(sample_rate, open_hz, cap);
+        let cap = if self.coupled {
+            COUPLED_S1_CAP
+        } else {
+            SIGMA1_CAP
+        };
+        // Tuned so the parallel polarisation, which rings longest, is the one in tune.
+        let hz = if self.coupled {
+            open_hz * POL_DETUNE.sqrt()
+        } else {
+            open_hz
+        };
+        let cal = calibration(sample_rate, hz, cap);
         let g = cal.grid;
         self.g = Some(g);
         self.cal = Some(cal);
@@ -2460,7 +2509,7 @@ impl StringCore for Fd {
         self.pol.u1[g.n] = w[0];
         self.pol2.u1[g.n] = w[1];
         // Another string shaking the bridge wakes this one.
-        if self.silent && w[0].abs() + w[1].abs() > 1e3 * SILENT_U {
+        if self.silent && w[0].abs() + w[1].abs() > 10.0 * COUPLED_SILENT_U {
             self.silent = false;
         }
     }
@@ -2477,6 +2526,72 @@ impl StringCore for Fd {
         BridgeForce {
             parallel: self.step() * OUT_GAIN,
             normal: 0.0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod coupled_tests {
+    use super::*;
+    use crate::bridge::Bridge;
+
+    fn energy(g: &Grid, p: &Pol, c2: f64) -> f64 {
+        let dxx = |u: &[f64], l: usize| (u[l + 1] - 2.0 * u[l] + u[l - 1]) / (g.h * g.h);
+        let (mut t, mut v) = (0.0, 0.0);
+        for l in 1..g.n {
+            let d = (p.u1[l] - p.u0[l]) / g.k;
+            t += d * d;
+            v += g.kappa * g.kappa * dxx(&p.u1, l) * dxx(&p.u0, l);
+        }
+        for l in 0..g.n {
+            v += c2 * (p.u1[l + 1] - p.u1[l]) * (p.u0[l + 1] - p.u0[l]) / (g.h * g.h);
+        }
+        0.5 * g.rho_a * g.h * (t + v)
+    }
+
+    /// Without losses, string and body only trade energy: the joint neither makes nor eats it.
+    #[test]
+    fn joint_conserves_energy() {
+        for fs in [44_100.0, 48_000.0, 96_000.0] {
+            for (s, &hz) in OPEN_HZ.iter().enumerate() {
+                let mut c = Fd::new();
+                c.set_coupled(true);
+                c.prepare(fs, hz);
+                c.s0_base = 0.0;
+                c.s0 = 0.0;
+                c.s0_normal = 0.0;
+                c.s1_open = 0.0;
+                c.full_rebuild = true;
+                let mut b = Bridge::default();
+                b.prepare(fs);
+                b.make_lossless();
+                c.gesture(&Gesture::Pluck {
+                    string: s as u8,
+                    force: 0.8,
+                    pos: 0.15,
+                    angle: 0.0,
+                    load_s: 0.005,
+                });
+                let (mut e0, mut moved) = (0.0, 0.0f64);
+                for i in 0..(0.5 * fs) as usize {
+                    let f = c.tick();
+                    b.tick([f.normal, f.parallel]);
+                    c.set_bridge(b.displacement());
+                    let g = c.g.unwrap();
+                    let c2 = g.c * g.c;
+                    if i == (0.05 * fs) as usize {
+                        e0 = energy(&g, &c.pol, c2)
+                            + energy(&g, &c.pol2, c2 / POL_DETUNE)
+                            + b.energy(fs);
+                    } else if i > (0.05 * fs) as usize && i.is_multiple_of(97) {
+                        let eb = b.energy(fs);
+                        let e = energy(&g, &c.pol, c2) + energy(&g, &c.pol2, c2 / POL_DETUNE) + eb;
+                        assert!((e / e0 - 1.0).abs() < 1e-6, "{fs} {s} {i}: {e} vs {e0}");
+                        moved = moved.max(eb / e0);
+                    }
+                }
+                assert!(moved > 1e-3, "string {s}: the body never took part");
+            }
         }
     }
 }
