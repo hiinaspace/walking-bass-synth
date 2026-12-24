@@ -490,7 +490,8 @@ impl Tunable for Waveguide {
             CoreParam::Interference
             | CoreParam::PluckDir
             | CoreParam::TensionMod
-            | CoreParam::PluckVariation => return,
+            | CoreParam::PluckVariation
+            | CoreParam::Humanize => return,
         }
         if self.fs > 0.0 {
             self.update_tuning();

@@ -78,9 +78,14 @@ pub struct WalkingBassParams {
     /// Tension modulation amount (finite-difference model only).
     #[id = "tmod"]
     pub tmod: FloatParam,
-    /// How much one pluck differs from the next (string-and-body model only).
+    /// How much one pluck's finger differs from the next (string-and-body model only, and only
+    /// while Humanize is on).
     #[id = "pluckvar"]
     pub pluck_var: FloatParam,
+    /// The player's unevenness in velocity and pluck position. 0 = off: the same notes and
+    /// parameters always give the same sound.
+    #[id = "humanize"]
+    pub humanize: FloatParam,
 }
 
 fn pedal_param(m: dsp::PedalMode) -> PedalModeParam {
@@ -228,6 +233,12 @@ impl Default for WalkingBassParams {
                 dsp::engine::DEFAULT_PLUCK_VAR as f32,
                 FloatRange::Linear { min: 0.0, max: 1.0 },
             )),
+            // Not smoothed, as pluck position.
+            humanize: percent(FloatParam::new(
+                "Humanize",
+                dsp::engine::HUMANIZE_LIVE as f32,
+                FloatRange::Linear { min: 0.0, max: 2.0 },
+            )),
         }
     }
 }
@@ -308,6 +319,7 @@ impl WalkingBass {
             (Param::PluckDir, step(&p.pluck_dir)),
             (Param::TensionMod, step(&p.tmod)),
             (Param::PluckVariation, p.pluck_var.value() as f64),
+            (Param::Humanize, p.humanize.value() as f64),
         ];
         for (param, v) in values {
             let i = param_index(param);
@@ -525,6 +537,7 @@ impl ClapPlugin for WalkingBass {
                 page.add_param(&p.release_depth);
             });
             section.add_page("Playing", |page| {
+                page.add_param(&p.humanize);
                 page.add_param(&p.legato_vel);
                 page.add_param(&p.ghost_vel);
                 page.add_param(&p.cc11_depth);

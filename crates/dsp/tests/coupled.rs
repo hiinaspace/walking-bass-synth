@@ -298,6 +298,7 @@ fn onset_spread(notes: &[Vec<f32>]) -> f64 {
 fn pluck_variation_makes_plucks_differ_and_repeats_after_reset() {
     let with = |v: f64| {
         let mut e = coupled(48_000.0);
+        e.set_param(Param::Humanize, 1.0);
         e.set_param(Param::PluckVariation, v);
         let first = eight_plucks(&mut e);
         e.reset();
@@ -324,6 +325,7 @@ fn pluck_variation_makes_plucks_differ_and_repeats_after_reset() {
 fn pluck_variation_is_stable() {
     for fs in [44_100.0, 96_000.0] {
         let mut e = coupled(fs);
+        e.set_param(Param::Humanize, 2.0);
         e.set_param(Param::PluckVariation, 1.0);
         e.set_param(Param::Interference, 1.0);
         for i in 0..80u32 {
@@ -337,4 +339,71 @@ fn pluck_variation_is_stable() {
         }
         assert_eq!(e.nan_resets(), 0);
     }
+}
+
+/// `line` (key, velocity), a pluck every 0.3 s, then rest until the synth is exactly silent.
+fn play_line(e: &mut Engine, line: &[(u8, f32)]) -> Vec<f32> {
+    let mut out = Vec::new();
+    for &(key, vel) in line {
+        e.handle_event(5, on(key, vel));
+        out.extend(run(e, 0.25));
+        e.handle_event(9, off(key, 0.5));
+        out.extend(run(e, 0.05));
+    }
+    out.extend(run(e, 26.0));
+    assert!(
+        out[out.len() - 1000..].iter().all(|&v| v == 0.0),
+        "not silent"
+    );
+    out
+}
+
+const LINE: [(u8, f32); 6] = [
+    (41, 0.8),
+    (45, 0.6),
+    (45, 0.6),
+    (48, 0.3),
+    (52, 0.9),
+    (45, 0.6),
+];
+
+/// Humanize off: a line sounds the same whatever random numbers were used before it, on any core
+/// and with pluck variation up. (The past must leave the left hand in the same places: where it
+/// rests on the other strings is part of the instrument's state and is heard, about 30 dB down
+/// on core 2.)
+#[test]
+fn humanize_off_depends_only_on_the_notes() {
+    for core in [0.0, 1.0, 2.0] {
+        let mut e = engine(48_000.0);
+        e.set_param(Param::Core, core);
+        e.set_param(Param::PluckVariation, 1.0);
+        play_line(&mut e, &LINE);
+        let a = play_line(&mut e, &LINE);
+        // Another past: random numbers used up, by other forces and pluck positions.
+        e.set_param(Param::Humanize, 2.0);
+        play_line(&mut e, &LINE[..3]);
+        play_line(&mut e, &LINE);
+        e.set_param(Param::Humanize, 0.0);
+        assert!(
+            a == play_line(&mut e, &LINE),
+            "core {core}: changed by its past"
+        );
+        // The parameter it would have varied still works from outside.
+        e.set_param(Param::PluckPos, 0.3);
+        assert!(
+            a != play_line(&mut e, &LINE),
+            "core {core}: pluck position ignored"
+        );
+    }
+}
+
+/// Humanize on: two passes differ, and a render from a reset still repeats.
+#[test]
+fn humanize_on_varies_and_repeats_after_reset() {
+    let mut e = coupled(48_000.0);
+    e.set_param(Param::Humanize, 1.0);
+    let a = play_line(&mut e, &LINE);
+    assert!(a != play_line(&mut e, &LINE));
+    e.reset();
+    assert!(a == play_line(&mut e, &LINE));
 }

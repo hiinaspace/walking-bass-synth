@@ -125,6 +125,8 @@ pub enum CoreParam {
     TensionMod,
     /// How much one pluck differs from the next, 0..1 (coupled string only).
     PluckVariation,
+    /// Scale of the coupled string's built-in scatter of pluck point and angle, 0..2.
+    Humanize,
 }
 
 /// A string core with tunable knobs.

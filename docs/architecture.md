@@ -226,6 +226,8 @@ The first round-5 build failed its check. This section describes the second buil
 
 **Pluck variation (`pluck_var`, plugin id `pluckvar`, default 0).** Each pluck draws its own finger width, release and pull time, position and angle, knock length, level, direction and shape, and finger-noise level, decay and start. The draws are seeded, so a render repeats. Without it, four plucks of one note at one velocity differ by 1.8 dB over the first 50 ms above 500 Hz (`gates.sameness`); recorded repeats differ by 6.7 dB (Sneakybass) and 4.2 dB (VSCO, six notes only). A player's spread of velocity and pluck position brings the synth to 3.0 dB, the control to 4.1 at 0.5 and 6.2 at 1. The ranges were set once and not fitted; the gates of round 6 still pass at 1. Pluck position and variation are read once per pluck and are not smoothed in the plugin, so a host modulator that moves at note-on reaches that note.
 
+It works only while Humanize is above 0, so one control turns off everything random.
+
 **Controls that do nothing here:** body amount and tension modulation.
 
 **Level.** `COUPLED_GAIN_DB` evens the notes two thirds of the way to equal loudness.
@@ -310,6 +312,14 @@ A pluck is due `pluck_delay_s` after its note-on (2 ms by default). Every schedu
 Same-sample order inside `Engine::process`: first the gestures scheduled earlier that fall due at this sample, then the events in the order they were queued, each followed at once by the gestures it makes due. The queue (16 entries) therefore only ever holds the pending pluck plus one event's immediate gestures (at most seven). If it ever overflows, plucks are evicted first, then finger gestures; a `Damp` or `Mute` is only ever replaced by a newer one. The output depends only on absolute event times, so any host block partition gives bit-identical audio (tested with blocks of 1, 17, 64, 512 samples and one whole-buffer block).
 
 Any randomness must be seeded and deterministic so renders are reproducible.
+
+**Humanize (`humanize`, 0..2; the engine and `render` default to 0, the plugin to 1).** The one switch for randomness, on every core.
+- **Off (0):** no random number reaches the sound. A pluck depends on the notes, the parameters and what still rings. The finger noise is seeded from the pluck's own force and position, so two identical plucks are identical and a small change of either gives new noise. The interpreter's hand is state, not randomness: where the left hand last rested on the other strings changes a note about 30 dB down on core 2 until the next reset.
+- **On:** each pluck's velocity gets a normal spread of 9 MIDI steps and its pluck position one of 15 % (relative), half of it drifting over about eight plucks. These are the spreads of the round 7 take the owner chose. Core 2 adds its own scatter of pluck point (8 %) and angle. All scale with the amount. Velocity changes after the slide-or-pluck decision, so it never turns a slide into a pluck, and notes under velocity 52 keep theirs. The numbers are seeded at reset, so a render from a reset repeats; a second pass without one differs.
+- **From outside:** velocity and pluck position stay ordinary inputs in both states (humanize spreads around them), and pluck position can be modulated by the host. With humanize off, a host that repeats its own randomness (a Bitwig clip with a fixed Seed) repeats the sound.
+- **Bounces are not special.** The plugin does not switch humanize by render mode: CLAP and VST3 use that only to say how much time there is, and a bounce should sound like what was heard.
+- Tests: `humanize_off_depends_only_on_the_notes`, `humanize_on_varies_and_repeats_after_reset`, and `humanize_off_repeats` through the CLAP interface, which also checks that a host modulator reaches its own note.
+- On one repeated note, humanize 1 gives a spread of 2.7 dB in `gates.sameness` (3.0 for a player's input, 0 when off).
 
 ## Body (`dsp::body`)
 

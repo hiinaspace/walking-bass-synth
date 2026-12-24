@@ -247,7 +247,21 @@ pub struct InterpParams {
     /// How long the plucking finger loads the string before letting go (the waveguide ignores it).
     pub pluck_load_s: f32,
     pub pedal_mode: PedalMode,
+    /// The player's own unevenness, 0..2: random spread of each pluck's velocity and pluck
+    /// position (1 = [`HUMAN_VEL`] and [`HUMAN_POS`], 0 = none, every pluck exactly as played).
+    pub humanize: f32,
 }
+
+/// Spread (standard deviation) at humanize 1: MIDI velocity steps, and pluck position relative to
+/// where it is set. Half of the position's variance drifts over about eight plucks, as a hand does.
+pub const HUMAN_VEL: f32 = 9.0;
+pub const HUMAN_POS: f32 = 0.15;
+const HUMAN_DRIFT: f32 = 0.875;
+/// Notes softer than this (MIDI velocity) keep their velocity, and no other is moved below
+/// [`HUMAN_VEL_MIN`]: the soft ones are played soft on purpose.
+const HUMAN_VEL_FROM: f32 = 52.0;
+const HUMAN_VEL_MIN: f32 = 54.0;
+const HUMAN_SEED: u64 = 0x5bd1_e995_9d1b_54a5;
 
 impl Default for InterpParams {
     fn default() -> Self {
@@ -272,6 +286,7 @@ impl Default for InterpParams {
             pluck_angle: 0.3,
             pluck_load_s: 0.003,
             pedal_mode: PedalMode::LetRing,
+            humanize: 0.0,
         }
     }
 }
@@ -311,6 +326,7 @@ impl InterpParams {
         self.pluck_pos = fix(self.pluck_pos, 0.02, 0.5, d.pluck_pos);
         self.pluck_angle = fix(self.pluck_angle, 0.0, 1.0, d.pluck_angle);
         self.pluck_load_s = fix(self.pluck_load_s, 0.0, 0.05, d.pluck_load_s);
+        self.humanize = fix(self.humanize, 0.0, 2.0, d.humanize);
         self
     }
 }
@@ -638,6 +654,9 @@ pub struct Interpreter {
     cur: u8,
     /// Last pluck generation handed out (0 = none; it is never [`NO_OWNER`] once used).
     generation: u32,
+    /// Humanize: random numbers, and the plucking hand's slow drift (standard deviations).
+    rng: u64,
+    drift: f32,
 }
 
 impl Default for Interpreter {
@@ -665,6 +684,8 @@ impl Interpreter {
             ringing: [None; STRINGS],
             cur: 0,
             generation: NO_OWNER,
+            rng: HUMAN_SEED,
+            drift: 0.0,
         }
     }
 
@@ -686,6 +707,8 @@ impl Interpreter {
         self.live = [false; STRINGS];
         self.ringing = [None; STRINGS];
         self.cur = 0;
+        self.rng = HUMAN_SEED;
+        self.drift = 0.0;
     }
 
     pub fn params(&self) -> &InterpParams {
@@ -766,6 +789,32 @@ impl Interpreter {
         }
         self.held[self.n_held] = h;
         self.n_held += 1;
+    }
+
+    /// A normally distributed random number (Box-Muller).
+    fn normal(&mut self) -> f32 {
+        let mut u = || 0.5 * (crate::fd::xorshift(&mut self.rng) + 1.0);
+        let (a, b) = (u().max(1e-12), u());
+        ((-2.0 * a.ln()).sqrt() * (std::f64::consts::TAU * b).cos()) as f32
+    }
+
+    /// Velocity and pluck position of a pluck played at `vel`, with the player's unevenness.
+    fn humanized(&mut self, vel: f32) -> (f32, f32) {
+        let (h, pos) = (self.params.humanize, self.params.pluck_pos);
+        if h <= 0.0 {
+            return (vel, pos);
+        }
+        let (dv, jump, step) = (self.normal(), self.normal(), self.normal());
+        self.drift = HUMAN_DRIFT * self.drift + (1.0 - HUMAN_DRIFT * HUMAN_DRIFT).sqrt() * step;
+        let vs = vel * MIDI_VEL_MAX;
+        let vel = if vs < HUMAN_VEL_FROM {
+            vel
+        } else {
+            let low = HUMAN_VEL_MIN.min(vs);
+            (vs + h * HUMAN_VEL * dv).clamp(low, MIDI_VEL_MAX) / MIDI_VEL_MAX
+        };
+        let x = (self.drift + jump) * std::f32::consts::FRAC_1_SQRT_2;
+        (vel, (pos * (h * HUMAN_POS * x).exp()).clamp(0.02, 0.5))
     }
 
     fn pluck_force(&self, vel: f32) -> f32 {
@@ -1066,10 +1115,11 @@ impl Interpreter {
         self.queue.cancel_plucks();
         let gen_ = self.next_generation();
         let due = now + self.delay_samples(self.params.pluck_delay_s);
+        let (vel, pos) = self.humanized(vel);
         let g = Gesture::Pluck {
             string: s,
             force: self.pluck_force(vel),
-            pos: self.params.pluck_pos,
+            pos,
             angle: self.params.pluck_angle,
             load_s: self.params.pluck_load_s,
         };
@@ -2507,5 +2557,44 @@ mod tests {
         let got: Vec<_> = std::iter::from_fn(|| i.pop_due(1000)).collect();
         assert!(i.dropped() > 0);
         assert!(is_damp(got.last().unwrap()), "{got:?}");
+    }
+
+    /// Velocity and position of `n` plucks of one note at MIDI velocity `vs`.
+    fn human_plucks(humanize: f32, vs: f32, n: usize) -> Vec<(f32, f32)> {
+        let mut it = Interpreter::new(InterpParams {
+            humanize,
+            velocity_curve: 1.0,
+            ..Default::default()
+        });
+        it.prepare(48_000.0);
+        (0..n)
+            .map(|_| {
+                let (vel, pos) = it.humanized(vs / MIDI_VEL_MAX);
+                (vel * MIDI_VEL_MAX, pos)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn humanize_spreads_velocity_and_position_as_heard() {
+        let sd = |x: &[f32]| {
+            let m = x.iter().sum::<f32>() / x.len() as f32;
+            (x.iter().map(|v| (v - m).powi(2)).sum::<f32>() / x.len() as f32).sqrt()
+        };
+        let p = InterpParams::default().pluck_pos;
+        let off = human_plucks(0.0, 92.0, 50);
+        assert!(off.iter().all(|&(v, x)| (v - 92.0).abs() < 1e-3 && x == p));
+        for h in [0.5, 1.0] {
+            let on = human_plucks(h, 90.0, 20_000);
+            let v: Vec<f32> = on.iter().map(|a| a.0).collect();
+            let x: Vec<f32> = on.iter().map(|a| (a.1 / p).ln()).collect();
+            assert!((sd(&v) / (h * HUMAN_VEL) - 1.0).abs() < 0.05, "{}", sd(&v));
+            assert!((sd(&x) / (h * HUMAN_POS) - 1.0).abs() < 0.05, "{}", sd(&x));
+            assert!(v.iter().all(|&v| v >= HUMAN_VEL_MIN - 1e-3));
+        }
+        // A deliberately soft note keeps its velocity, not its position.
+        let soft = human_plucks(2.0, 40.0, 200);
+        assert!(soft.iter().all(|a| (a.0 - 40.0).abs() < 1e-3));
+        assert!(soft.iter().any(|a| a.1 != p));
     }
 }

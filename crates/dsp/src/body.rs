@@ -276,6 +276,11 @@ impl Burst {
         self.wait = 0;
     }
 
+    /// Make the next burst's noise a function of `key` alone, not of the bursts before it.
+    pub fn reseed(&mut self, key: u64) {
+        self.rng = splitmix(self.seed ^ key);
+    }
+
     /// A pluck with `force` 0..1 starts a new burst (it replaces one still running).
     pub fn start(&mut self, force: f64) {
         self.start_with_gain(force, 1.0);

@@ -50,12 +50,16 @@ pub enum Param {
     PluckDir,
     /// Tension modulation amount 0..1 (finite-difference core only; 0 = linear string).
     TensionMod,
-    /// How much one pluck differs from the next, 0..1 (core 2 only).
+    /// How much one pluck's finger differs from the next, 0..1 (core 2 only; nothing while
+    /// `Humanize` is 0).
     PluckVariation,
+    /// The player's unevenness, 0..2 (see [`InterpParams::humanize`]). At 0 the engine uses no
+    /// random numbers: a pluck depends only on the notes and parameters.
+    Humanize,
 }
 
 impl Param {
-    pub const ALL: [Param; 19] = [
+    pub const ALL: [Param; 20] = [
         Param::GainDb,
         Param::BodyAmount,
         Param::Decay,
@@ -75,6 +79,7 @@ impl Param {
         Param::PluckDir,
         Param::TensionMod,
         Param::PluckVariation,
+        Param::Humanize,
     ];
 
     pub fn name(self) -> &'static str {
@@ -98,6 +103,7 @@ impl Param {
             Param::PluckDir => "pluckdir",
             Param::TensionMod => "tmod",
             Param::PluckVariation => "pluck_var",
+            Param::Humanize => "humanize",
         }
     }
 
@@ -116,7 +122,11 @@ pub const DEFAULT_CORE: u32 = 0;
 pub const DEFAULT_FBI: f64 = crate::fd::FBI_DEFAULT;
 pub const DEFAULT_PLUCK_DIR: f64 = crate::fd::PLUCK_DIR_DEFAULT;
 pub const DEFAULT_TMOD: f64 = crate::fd::TMOD_DEFAULT;
-/// Default pluck variation: none, until the owner has heard it.
+/// The engine is exact by default; the plugin turns this on ([`HUMANIZE_LIVE`]).
+pub const DEFAULT_HUMANIZE: f64 = 0.0;
+/// The amount the owner chose by ear (round 7, take C).
+pub const HUMANIZE_LIVE: f64 = 1.0;
+/// Default pluck variation: none.
 pub const DEFAULT_PLUCK_VAR: f64 = 0.0;
 
 const MAX_PENDING: usize = 1024;
@@ -201,6 +211,7 @@ pub struct Engine<C: StringCore + Tunable = Switch> {
     knock: Knock,
     /// Pluck variation amount and the random numbers behind it (unused at 0).
     variation: f64,
+    humanize: f64,
     rng: u64,
     coupled: bool,
     /// One finger-noise burst per string, started by that string's plucks.
@@ -242,6 +253,7 @@ impl<C: StringCore + Tunable> Engine<C> {
             bridge: Bridge::default(),
             knock: Knock::default(),
             variation: DEFAULT_PLUCK_VAR,
+            humanize: DEFAULT_HUMANIZE,
             rng: FINGER_SEED,
             coupled: false,
             bursts: [Burst::default(); STRINGS],
@@ -330,7 +342,13 @@ impl<C: StringCore + Tunable> Engine<C> {
         let s = g.string() as usize;
         if let Some(c) = self.cores.get_mut(s) {
             c.gesture(g);
-            if let Gesture::Pluck { force, .. } = *g {
+            if let Gesture::Pluck { force, pos, .. } = *g {
+                if self.humanize <= 0.0 {
+                    // Noise that depends on this pluck alone, so the same note played the same
+                    // way sounds the same wherever the playback started.
+                    let key = (force.to_bits() as u64) << 32 | pos.to_bits() as u64;
+                    self.bursts[s].reseed(key);
+                }
                 let since = self.last_off.map_or(f64::INFINITY, |t| {
                     self.now.saturating_sub(t) as f64 / self.sample_rate.max(1.0)
                 });
@@ -346,7 +364,7 @@ impl<C: StringCore + Tunable> Engine<C> {
                         amp: [KNOCK_N * force as f64, 0.0],
                         shape: [0.0; 2],
                     };
-                    if self.variation > 0.0 {
+                    if self.humanize > 0.0 && self.variation > 0.0 {
                         let a = self.variation;
                         let mut r = || a * xorshift(&mut self.rng);
                         let db = |x: f64| 10f64.powf(x / 20.0);
@@ -435,15 +453,28 @@ impl<C: StringCore + Tunable> Engine<C> {
                 self.cores.iter_mut().for_each(|c| c.select_core(i));
                 return;
             }
-            Param::Interference | Param::PluckDir | Param::TensionMod | Param::PluckVariation => {
+            Param::Humanize | Param::PluckVariation => {
+                if p == Param::Humanize {
+                    self.humanize = v.clamp(0.0, 2.0);
+                    ip.humanize = self.humanize as f32;
+                } else {
+                    self.variation = v.clamp(0.0, 1.0);
+                }
+                let var = if self.humanize > 0.0 {
+                    self.variation
+                } else {
+                    0.0
+                };
+                for c in &mut self.cores {
+                    c.set_core_param(CoreParam::Humanize, self.humanize);
+                    c.set_core_param(CoreParam::PluckVariation, var);
+                }
+            }
+            Param::Interference | Param::PluckDir | Param::TensionMod => {
                 let cp = match p {
                     Param::Interference => CoreParam::Interference,
                     Param::PluckDir => CoreParam::PluckDir,
-                    Param::TensionMod => CoreParam::TensionMod,
-                    _ => {
-                        self.variation = v.clamp(0.0, 1.0);
-                        CoreParam::PluckVariation
-                    }
+                    _ => CoreParam::TensionMod,
                 };
                 self.cores.iter_mut().for_each(|c| c.set_core_param(cp, v));
                 return;

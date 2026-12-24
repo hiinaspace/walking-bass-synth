@@ -1333,6 +1333,8 @@ pub struct Fd {
     /// so an amount of 0 changes nothing).
     variation: f64,
     rng_finger: u64,
+    /// Scale of the pluck point's and angle's own scatter.
+    humanize: f64,
     /// Board relief below the straight line per point (unscaled), metres.
     rel: Vec<f64>,
     /// Gap (m) at point l, on points `c_lo..=c_hi`, is `gap_m` times the blend by `gap_e`
@@ -1385,6 +1387,7 @@ impl Fd {
             tmod: TMOD_DEFAULT,
             variation: 0.0,
             rng_finger: 1,
+            humanize: 0.0,
             gap_m: f64::INFINITY,
             ..Default::default()
         }
@@ -1911,8 +1914,9 @@ impl Fd {
         // Finger width, release and pull time, times the default.
         let mut finger = [1.0; 3];
         if self.coupled {
-            pos *= 1.0 + PLUCK_POS_VAR * self.vary();
-            let mut th = PLUCK_ANGLE + PLUCK_ANGLE_VAR * self.vary();
+            let h = self.humanize;
+            pos *= 1.0 + h * PLUCK_POS_VAR * self.vary();
+            let mut th = PLUCK_ANGLE + h * PLUCK_ANGLE_VAR * self.vary();
             if self.variation > 0.0 {
                 pos *= 1.0 + VARY_POS * self.vary_finger();
                 th += VARY_ANGLE * self.vary_finger();
@@ -2372,6 +2376,11 @@ impl Tunable for Fd {
             }
             CoreParam::PluckVariation => {
                 self.variation = value.clamp(0.0, 1.0);
+                return;
+            }
+            CoreParam::Humanize => {
+                self.humanize = value.clamp(0.0, 2.0);
+                return;
             }
             CoreParam::TensionMod => {
                 self.tmod = value.clamp(0.0, 1.0);

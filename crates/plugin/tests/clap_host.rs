@@ -65,6 +65,8 @@ fn host() -> clap_host {
 enum Ev {
     Note(clap_event_note),
     Midi(clap_event_midi),
+    Value(clap_event_param_value),
+    Mod(clap_event_param_mod),
 }
 
 impl Ev {
@@ -72,6 +74,8 @@ impl Ev {
         match self {
             Ev::Note(n) => &n.header,
             Ev::Midi(m) => &m.header,
+            Ev::Value(p) => &p.header,
+            Ev::Mod(p) => &p.header,
         }
     }
     fn time(&self) -> u32 {
@@ -111,6 +115,42 @@ fn midi(time: u32, data: [u8; 3]) -> Ev {
         },
         port_index: 0,
         data,
+    })
+}
+
+fn param_header(type_: u16, size: usize) -> clap_event_header {
+    clap_event_header {
+        size: size as u32,
+        time: 0,
+        space_id: CLAP_CORE_EVENT_SPACE_ID,
+        type_,
+        flags: 0,
+    }
+}
+
+fn set(param_id: u32, value: f64) -> Ev {
+    Ev::Value(clap_event_param_value {
+        header: param_header(CLAP_EVENT_PARAM_VALUE, size_of::<clap_event_param_value>()),
+        param_id,
+        cookie: ptr::null_mut(),
+        note_id: -1,
+        port_index: -1,
+        channel: -1,
+        key: -1,
+        value,
+    })
+}
+
+fn modulate(param_id: u32, amount: f64) -> Ev {
+    Ev::Mod(clap_event_param_mod {
+        header: param_header(CLAP_EVENT_PARAM_MOD, size_of::<clap_event_param_mod>()),
+        param_id,
+        cookie: ptr::null_mut(),
+        note_id: -1,
+        port_index: -1,
+        channel: -1,
+        key: -1,
+        amount,
     })
 }
 
@@ -178,6 +218,7 @@ fn script() -> Vec<(u64, Ev)> {
 fn dsp_reference(n: usize) -> Vec<f32> {
     let mut e = dsp::Engine::default();
     e.prepare(SR);
+    e.set_param(dsp::Param::Humanize, dsp::engine::HUMANIZE_LIVE); // the plugin's default
     let to_dsp = |ev: &Ev| -> dsp::MidiEvent {
         match ev {
             Ev::Note(n) if n.header.type_ == CLAP_EVENT_NOTE_ON => dsp::MidiEvent::NoteOn {
@@ -190,6 +231,7 @@ fn dsp_reference(n: usize) -> Vec<f32> {
                 key: n.key as u8,
                 velocity: n.velocity as f32,
             },
+            Ev::Value(_) | Ev::Mod(_) => unreachable!("not in the script"),
             Ev::Midi(m) => match m.data[0] & 0xF0 {
                 0x90 => dsp::MidiEvent::NoteOn {
                     channel: 0,
@@ -231,6 +273,133 @@ unsafe fn ext<T>(plugin: *const clap_plugin, id: &CStr) -> *const T {
 
 fn state_dir() -> PathBuf {
     std::env::temp_dir().join(format!("wbs-clap-host-test-{}", std::process::id()))
+}
+
+/// Process `total` samples of `script` (its times count from the first of them).
+unsafe fn play(
+    plugin: *const clap_plugin,
+    script: &[(u64, Ev)],
+    total: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    unsafe {
+        let mut left = vec![0.0f32; total];
+        let mut right = vec![0.0f32; total];
+        let mut k = 0;
+        let mut pos = 0usize;
+        while pos < total {
+            let len = (BLOCK as usize).min(total - pos);
+            let mut evs: Vec<Ev> = Vec::new();
+            while k < script.len() && (script[k].0 as usize) < pos + len {
+                let mut e = script[k].1;
+                let t = (script[k].0 as usize - pos) as u32;
+                match &mut e {
+                    Ev::Note(n) => n.header.time = t,
+                    Ev::Midi(m) => m.header.time = t,
+                    Ev::Value(p) => p.header.time = t,
+                    Ev::Mod(p) => p.header.time = t,
+                }
+                evs.push(e);
+                k += 1;
+            }
+            assert!(evs.windows(2).all(|w| w[0].time() <= w[1].time()));
+            let in_events = clap_input_events {
+                ctx: &evs as *const Vec<Ev> as *mut c_void,
+                size: Some(in_size),
+                get: Some(in_get),
+            };
+            let out_events = clap_output_events {
+                ctx: ptr::null_mut(),
+                try_push: Some(out_push),
+            };
+            let mut l = left[pos..pos + len].to_vec();
+            let mut r = right[pos..pos + len].to_vec();
+            let mut chans = [l.as_mut_ptr(), r.as_mut_ptr()];
+            let mut out_buf = clap_audio_buffer {
+                data32: chans.as_mut_ptr(),
+                data64: ptr::null_mut(),
+                channel_count: 2,
+                latency: 0,
+                constant_mask: 0,
+            };
+            let process = clap_process {
+                steady_time: pos as i64,
+                frames_count: len as u32,
+                transport: ptr::null(),
+                audio_inputs: ptr::null(),
+                audio_outputs: &mut out_buf,
+                audio_inputs_count: 0,
+                audio_outputs_count: 1,
+                in_events: &in_events,
+                out_events: &out_events,
+            };
+            let status = ((*plugin).process.unwrap())(plugin, &process);
+            assert!(status != clap_sys::process::CLAP_PROCESS_ERROR);
+            left[pos..pos + len].copy_from_slice(&l);
+            right[pos..pos + len].copy_from_slice(&r);
+            pos += len;
+        }
+        (left, right)
+    }
+}
+
+/// With Humanize off, the string-and-body model plays the same line the same way again without
+/// a reset in between, and a host modulator still moves the pluck point of the note it comes with.
+unsafe fn humanize_off_repeats(
+    plugin: *const clap_plugin,
+    params: *const clap_plugin_params,
+    count: u32,
+) {
+    unsafe {
+        let id = |name: &str| {
+            (0..count)
+                .find_map(|i| {
+                    let mut info: clap_param_info = std::mem::zeroed();
+                    ((*params).get_info.unwrap())(plugin, i, &mut info);
+                    (cstr(&info.name) == name).then_some(info)
+                })
+                .unwrap_or_else(|| panic!("no parameter {name}"))
+        };
+        let (core, human, pos) = (id("String model"), id("Humanize"), id("Pluck position"));
+        assert!(pos.flags & clap_sys::ext::params::CLAP_PARAM_IS_MODULATABLE != 0);
+        let s = |t: f64| (t * SR) as u64 + 37;
+        // Four plucks of one note at one velocity, then long enough to fall silent.
+        let line = |amount: &[f64; 4]| {
+            let mut v = Vec::new();
+            for (i, &a) in amount.iter().enumerate() {
+                let t = 0.5 * i as f64;
+                v.push((s(t), modulate(pos.id, a)));
+                v.push((s(t), note(true, 0, 45, 0.7)));
+                v.push((s(t + 0.4), note(false, 0, 45, 0.5)));
+            }
+            v
+        };
+        let total = (27.0 * SR) as usize;
+        let pass = |human_value: f64, amount: &[f64; 4]| {
+            let mut v = vec![
+                (0, set(core.id, core.max_value)),
+                (0, set(human.id, human_value)),
+            ];
+            v.extend(line(amount));
+            play(plugin, &v, total).0
+        };
+        let still = [0.0; 4];
+        pass(1.0, &still); // a history the later passes must not depend on
+        let (a, b) = (pass(0.0, &still), pass(0.0, &still));
+        assert!(a.iter().any(|v| v.abs() > 0.01), "silent");
+        assert_eq!(a[total - 1], 0.0, "still sounding");
+        assert!(a == b, "humanize off: the second pass differs");
+        // One unit of modulation is one unit of the normalised parameter.
+        let moved = pass(0.0, &[0.0, 0.0, 0.2, 0.0]);
+        let first = s(1.0) as usize;
+        assert!(a[..first] == moved[..first], "modulation leaked backwards");
+        let n = 2400;
+        assert!(
+            a[first..first + n] != moved[first..first + n],
+            "modulation missed its own pluck"
+        );
+        let (c, d) = (pass(1.0, &still), pass(1.0, &still));
+        assert!(c != d, "humanize on: the second pass is the same");
+    }
 }
 
 unsafe fn exercise(entry: &clap_plugin_entry, path: &Path) {
@@ -317,61 +486,7 @@ unsafe fn exercise(entry: &clap_plugin_entry, path: &Path) {
         assert!(((*plugin).activate.unwrap())(plugin, SR, 1, BLOCK));
         assert!(((*plugin).start_processing.unwrap())(plugin));
         let total = (2.0 * SR) as usize;
-        let mut left = vec![0.0f32; total];
-        let mut right = vec![0.0f32; total];
-        let script = script();
-        let mut k = 0;
-        let mut pos = 0usize;
-        while pos < total {
-            let len = (BLOCK as usize).min(total - pos);
-            let mut evs: Vec<Ev> = Vec::new();
-            while k < script.len() && (script[k].0 as usize) < pos + len {
-                let mut e = script[k].1;
-                let t = (script[k].0 as usize - pos) as u32;
-                match &mut e {
-                    Ev::Note(n) => n.header.time = t,
-                    Ev::Midi(m) => m.header.time = t,
-                }
-                evs.push(e);
-                k += 1;
-            }
-            assert!(evs.windows(2).all(|w| w[0].time() <= w[1].time()));
-            let in_events = clap_input_events {
-                ctx: &evs as *const Vec<Ev> as *mut c_void,
-                size: Some(in_size),
-                get: Some(in_get),
-            };
-            let out_events = clap_output_events {
-                ctx: ptr::null_mut(),
-                try_push: Some(out_push),
-            };
-            let mut l = left[pos..pos + len].to_vec();
-            let mut r = right[pos..pos + len].to_vec();
-            let mut chans = [l.as_mut_ptr(), r.as_mut_ptr()];
-            let mut out_buf = clap_audio_buffer {
-                data32: chans.as_mut_ptr(),
-                data64: ptr::null_mut(),
-                channel_count: 2,
-                latency: 0,
-                constant_mask: 0,
-            };
-            let process = clap_process {
-                steady_time: pos as i64,
-                frames_count: len as u32,
-                transport: ptr::null(),
-                audio_inputs: ptr::null(),
-                audio_outputs: &mut out_buf,
-                audio_inputs_count: 0,
-                audio_outputs_count: 1,
-                in_events: &in_events,
-                out_events: &out_events,
-            };
-            let status = ((*plugin).process.unwrap())(plugin, &process);
-            assert!(status != clap_sys::process::CLAP_PROCESS_ERROR);
-            left[pos..pos + len].copy_from_slice(&l);
-            right[pos..pos + len].copy_from_slice(&r);
-            pos += len;
-        }
+        let (left, right) = play(plugin, &script(), total);
         assert!(left.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
         assert_eq!(
             left, right,
@@ -390,6 +505,8 @@ unsafe fn exercise(entry: &clap_plugin_entry, path: &Path) {
             max_diff < 1e-4,
             "plugin output differs from the engine: {max_diff}"
         );
+
+        humanize_off_repeats(plugin, params, count);
 
         // State round trip.
         let st: *const clap_plugin_state = ext(plugin, CLAP_EXT_STATE);
@@ -432,7 +549,8 @@ fn check_log(dir: &Path) {
         "log {}: {ons} note_on, {offs} note_off, {ccs} cc",
         files[0].path().display()
     );
-    assert_eq!((ons, offs, ccs), (4, 4, 3), "{text}");
+    // The script's 4 notes, and 6 passes of 4 in `humanize_off_repeats`.
+    assert_eq!((ons, offs, ccs), (28, 28, 3), "{text}");
     // Sample times are absolute and sample-accurate.
     assert!(
         text.contains("\"key\":41,\"velocity\":0.8,\"sample\":37,"),
