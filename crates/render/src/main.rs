@@ -7,6 +7,9 @@
 //! render --demo-mid <out.mid>        (write the built-in demo as a MIDI file)
 //! render --list-params
 //! ```
+//!
+//! `--auto FILE` changes parameters during a MIDI render, as a host's automation or modulators
+//! would (lines: seconds name value).
 
 use std::process::ExitCode;
 
@@ -24,7 +27,7 @@ struct Timed {
 }
 
 const USAGE: &str = "usage:
-  render <in.mid> <out.wav> [--sr 48000] [--tail 3.0] [--set name=value ...]
+  render <in.mid> <out.wav> [--sr 48000] [--tail 3.0] [--set name=value ...] [--auto file]
   render --demo <out.wav> [--sr 48000] [--tail 3.0] [--set name=value ...]
   render --demo-mid <out.mid>
   render --list-params";
@@ -36,6 +39,7 @@ struct Args {
     sr: u32,
     tail: f64,
     sets: Vec<(Param, f64)>,
+    auto: Option<String>,
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -44,6 +48,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut sr = 48_000u32;
     let mut tail = 3.0f64;
     let mut sets = Vec::new();
+    let mut auto = None;
     let mut i = 0;
     while i < argv.len() {
         let a = argv[i].as_str();
@@ -67,6 +72,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                     return Err(format!("--tail {tail} out of range"));
                 }
             }
+            "--auto" => auto = Some(value()?),
             "--set" => {
                 let kv = value()?;
                 let (k, v) = kv
@@ -94,6 +100,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         sr,
         tail,
         sets,
+        auto,
     })
 }
 
@@ -312,8 +319,32 @@ fn render_notes(notes: &[(f64, Gesture)], sr: u32, tail: f64, sets: &[(Param, f6
     out
 }
 
-/// Run the engine over `events` in 64-sample blocks with sample-accurate offsets.
-fn render(events: &[Timed], sr: u32, tail: f64, sets: &[(Param, f64)]) -> Vec<f32> {
+/// Parameter changes: `seconds name value` per line, in any order.
+fn read_auto(text: &str) -> Result<Vec<(f64, Param, f64)>, String> {
+    let mut out = Vec::new();
+    for (i, l) in text.lines().enumerate().filter(|(_, l)| !l.is_empty()) {
+        let bad = || format!("automation line {}: want `seconds name value`", i + 1);
+        let v: Vec<&str> = l.split_whitespace().collect();
+        let [t, name, value] = v[..] else {
+            return Err(bad());
+        };
+        let p = Param::from_name(name).ok_or_else(|| format!("unknown parameter {name}"))?;
+        let (t, value) = (t.parse(), value.parse());
+        out.push((t.map_err(|_| bad())?, p, value.map_err(|_| bad())?));
+    }
+    out.sort_by(|a: &(f64, Param, f64), b| a.0.total_cmp(&b.0));
+    Ok(out)
+}
+
+/// Run the engine over `events` in 64-sample blocks with sample-accurate offsets. A change in
+/// `auto` takes effect at its sample, before that sample's events.
+fn render(
+    events: &[Timed],
+    sr: u32,
+    tail: f64,
+    sets: &[(Param, f64)],
+    auto: &[(f64, Param, f64)],
+) -> Vec<f32> {
     let srf = sr as f64;
     let mut engine = Engine::default();
     engine.prepare(srf);
@@ -330,8 +361,16 @@ fn render(events: &[Timed], sr: u32, tail: f64, sets: &[(Param, f64)]) -> Vec<f3
     let mut out = vec![0.0f32; n];
     let mut k = 0;
     let mut pos = 0usize;
+    let at = |a: &(f64, Param, f64)| (a.0.max(0.0) * srf).round() as usize;
+    let mut auto = auto.iter().peekable();
     while pos < n {
-        let len = BLOCK.min(n - pos);
+        while let Some(a) = auto.next_if(|a| at(a) <= pos) {
+            engine.set_param(a.1, a.2);
+        }
+        let mut len = BLOCK.min(n - pos);
+        if let Some(a) = auto.peek() {
+            len = len.min(at(a) - pos);
+        }
         while k < ev.len() && ev[k].0 < (pos + len) as u64 {
             engine.handle_event((ev[k].0 - pos as u64) as u32, ev[k].1);
             k += 1;
@@ -382,7 +421,11 @@ fn run(argv: &[String]) -> Result<(), String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
         read_smf(&bytes)?
     };
-    let x = render(&events, args.sr, args.tail, &args.sets);
+    let auto = match &args.auto {
+        Some(p) => read_auto(&std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?)?,
+        None => Vec::new(),
+    };
+    let x = render(&events, args.sr, args.tail, &args.sets, &auto);
     write_wav(&args.output, args.sr, &x)?;
     let peak = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     eprintln!(
@@ -413,8 +456,8 @@ mod tests {
 
     #[test]
     fn demo_is_deterministic_and_bounded() {
-        let a = render(&demo_events(), 48_000, 1.0, &[]);
-        let b = render(&demo_events(), 48_000, 1.0, &[]);
+        let a = render(&demo_events(), 48_000, 1.0, &[], &[]);
+        let b = render(&demo_events(), 48_000, 1.0, &[], &[]);
         assert_eq!(a, b);
         assert!(a.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
         let peak = a.iter().fold(0.0f32, |m, v| m.max(v.abs()));
@@ -436,9 +479,21 @@ mod tests {
             assert!((a.t - b.t).abs() < 1e-9);
         }
         assert_eq!(
-            render(&from_file, 48_000, 0.5, &[]),
-            render(&direct, 48_000, 0.5, &[])
+            render(&from_file, 48_000, 0.5, &[], &[]),
+            render(&direct, 48_000, 0.5, &[], &[])
         );
+    }
+
+    #[test]
+    fn automation_acts_at_its_time() {
+        let a = read_auto("1.0 pluck_pos 0.1\n0.5 decay 2\n").unwrap();
+        assert_eq!((a[0].0, a[1].1), (0.5, Param::PluckPos));
+        assert!(read_auto("1.0 nope 1").is_err() && read_auto("1.0 decay").is_err());
+        let ev = demo_events();
+        let plain = render(&ev, 48_000, 0.5, &[], &[]);
+        let moved = render(&ev, 48_000, 0.5, &[], &a[1..]);
+        assert_eq!(plain[..48_000], moved[..48_000]);
+        assert_ne!(plain, moved);
     }
 
     #[test]

@@ -180,6 +180,14 @@ pub const CORE_MATCH: [(f64, f64); 3] = [(194.2, 1298.7), (194.2, 1298.7), (4878
 /// -1.96 dBFS, knee -1.94). The takes then play 1.0-1.6 dB under SWAM's rms.
 pub const CORE_MATCH_GAIN: f64 = 0.6245;
 
+/// Next pseudo-random value in -1..1.
+pub(crate) fn xorshift(s: &mut u64) -> f64 {
+    *s ^= *s << 13;
+    *s ^= *s >> 7;
+    *s ^= *s << 17;
+    (*s >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+}
+
 /// [`CORE_MATCH`] at one sample rate: bilinear transform, prewarped at each corner.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CoreMatch {
@@ -266,6 +274,15 @@ const COUPLED_FBI_OCTAVES: f64 = 14.0;
 pub const SOFT_RELEASE_S: f64 = 0.0012;
 /// Pluck point: relative spread from one pluck to the next.
 pub const PLUCK_POS_VAR: f64 = 0.08;
+/// What the pluck variation control adds at 1, each times a random number in -1..1 of its own:
+/// pluck point (relative), angle (radians), and the natural logs of the finger's width, of the
+/// time it takes to let go and of the time it pulls. A fingertip lands a little differently each
+/// time: more pad or more tip, quicker or slower off the string.
+const VARY_POS: f64 = 0.12;
+const VARY_ANGLE: f64 = 0.35;
+const VARY_WIDTH: f64 = 0.5;
+const VARY_RELEASE: f64 = 1.0;
+const VARY_LOAD: f64 = 0.6;
 
 const MAX_IMPULSE: f64 = 4.0;
 const HF_HZ: f64 = 2000.0;
@@ -1312,6 +1329,10 @@ pub struct Fd {
     fbi: f64,
     pluck_dir: f64,
     tmod: f64,
+    /// Pluck variation amount, and the finger's own random numbers for it (kept apart from `rng`,
+    /// so an amount of 0 changes nothing).
+    variation: f64,
+    rng_finger: u64,
     /// Board relief below the straight line per point (unscaled), metres.
     rel: Vec<f64>,
     /// Gap (m) at point l, on points `c_lo..=c_hi`, is `gap_m` times the blend by `gap_e`
@@ -1362,6 +1383,8 @@ impl Fd {
             fbi: FBI_DEFAULT,
             pluck_dir: PLUCK_DIR_DEFAULT,
             tmod: TMOD_DEFAULT,
+            variation: 0.0,
+            rng_finger: 1,
             gap_m: f64::INFINITY,
             ..Default::default()
         }
@@ -1473,10 +1496,12 @@ impl Fd {
 
     /// Next pseudo-random value in -1..1 (one pluck differs a little from the next).
     fn vary(&mut self) -> f64 {
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        (self.rng >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+        xorshift(&mut self.rng)
+    }
+
+    /// The finger's next random number, -1..1, times the variation amount.
+    fn vary_finger(&mut self) -> f64 {
+        self.variation * xorshift(&mut self.rng_finger)
     }
 
     fn update_losses(&mut self) {
@@ -1883,16 +1908,24 @@ impl Fd {
         self.strip_snap = true;
         let ls = self.sounding_length();
         let mut pos = pos;
+        // Finger width, release and pull time, times the default.
+        let mut finger = [1.0; 3];
         if self.coupled {
             pos *= 1.0 + PLUCK_POS_VAR * self.vary();
-            let th = PLUCK_ANGLE + PLUCK_ANGLE_VAR * self.vary();
+            let mut th = PLUCK_ANGLE + PLUCK_ANGLE_VAR * self.vary();
+            if self.variation > 0.0 {
+                pos *= 1.0 + VARY_POS * self.vary_finger();
+                th += VARY_ANGLE * self.vary_finger();
+                finger =
+                    [VARY_WIDTH, VARY_RELEASE, VARY_LOAD].map(|a| (a * self.vary_finger()).exp());
+            }
             self.pluck_uv = [th.cos(), th.sin()];
         }
         let centre = LENGTH_M - pos * ls;
         // Keep the finger on the sounding segment: off the bridge and clear of the
         // stopping finger's bump.
         let room = (pos * ls).min((1.0 - pos) * ls - grid.width).max(0.0);
-        let width = PLUCK_WIDTH_M.min(2.0 * room);
+        let width = (PLUCK_WIDTH_M * finger[0]).min(2.0 * room);
         let gain_db = if self.coupled {
             let x = self.stop_semis().clamp(0.0, 24.0);
             let (i, t) = (x as usize, x.fract());
@@ -1906,10 +1939,10 @@ impl Fd {
         f.place(grid, centre, width);
         f.kind = ForceKind::Pluck;
         f.amp = PLUCK_MAX_N * force * gain;
-        f.n_up = ((load * self.fs).round() as u32).max(1);
+        f.n_up = ((load * finger[2] * self.fs).round() as u32).max(1);
         // A soft pluck lets the string go more slowly, which is what makes it darker.
         let release = if self.coupled {
-            SOFT_RELEASE_S * (1.0 - force.clamp(0.0, 1.0).sqrt()) + PLUCK_RELEASE_S
+            (SOFT_RELEASE_S * (1.0 - force.clamp(0.0, 1.0).sqrt()) + PLUCK_RELEASE_S) * finger[1]
         } else {
             PLUCK_RELEASE_S
         };
@@ -2337,6 +2370,9 @@ impl Tunable for Fd {
                 self.pluck_dir = value.clamp(0.0, 1.0);
                 return;
             }
+            CoreParam::PluckVariation => {
+                self.variation = value.clamp(0.0, 1.0);
+            }
             CoreParam::TensionMod => {
                 self.tmod = value.clamp(0.0, 1.0);
                 return;
@@ -2412,6 +2448,7 @@ impl StringCore for Fd {
         self.force2 = 0.0;
         self.pluck_uv = [PLUCK_ANGLE.cos(), PLUCK_ANGLE.sin()];
         self.rng = 0x9e37_79b9_7f4a_7c15 ^ (self.string as u64 + 1);
+        self.rng_finger = 0xd1b5_4a32_d192_ed03 ^ (self.string as u64 + 1);
         self.contacts = [Contact::default(); CONTACTS];
         self.shapes = [Shape::default(); CONTACTS];
         self.slot = std::array::from_fn(|i| i);

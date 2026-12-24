@@ -234,12 +234,17 @@ pub struct Burst {
     len: u32,
     attack_n: f64,
     decay_k: f64,
+    /// This burst's decay per sample, and samples before it starts.
+    k: f64,
+    wait: u32,
+    fs: f64,
     peak: f64,
     env: f64,
 }
 
 impl Burst {
     pub fn prepare(&mut self, fs: f64, string: usize) {
+        self.fs = fs;
         self.seed = splitmix(BURST_SEED.wrapping_add(string as u64));
         self.hp_a = (-std::f64::consts::TAU * BURST_HP_HZ.min(0.45 * fs) / fs).exp();
         self.lp_b = (-std::f64::consts::TAU * BURST_LP_HZ.min(0.45 * fs) / fs).exp();
@@ -268,6 +273,7 @@ impl Burst {
         self.lp_y1 = 0.0;
         self.t = self.len;
         self.env = 0.0;
+        self.wait = 0;
     }
 
     /// A pluck with `force` 0..1 starts a new burst (it replaces one still running).
@@ -278,16 +284,31 @@ impl Burst {
     /// As [`Burst::start`], with the burst's level times `gain` (a gain of exactly 1 gives
     /// the same samples as `start`).
     pub fn start_with_gain(&mut self, force: f64, gain: f64) {
+        self.start_varied(force, gain, 0.0, 1.0);
+    }
+
+    /// As [`Burst::start_with_gain`], `delay_s` later and dying away `decay` times as slowly.
+    pub fn start_varied(&mut self, force: f64, gain: f64, delay_s: f64, decay: f64) {
         if !force.is_finite() || force <= 0.0 || self.len == 0 || gain.is_nan() || gain <= 0.0 {
             return;
         }
         self.peak = BURST_PEAK * force.min(1.0).powf(BURST_FORCE_EXP) * gain.min(1.0);
         self.t = 0;
+        self.wait = (delay_s.max(0.0) * self.fs) as u32;
+        self.k = if decay == 1.0 {
+            self.decay_k
+        } else {
+            self.decay_k.powf(1.0 / decay.max(0.1))
+        };
     }
 
     #[inline]
     pub fn tick(&mut self) -> f64 {
         if self.t >= self.len {
+            return 0.0;
+        }
+        if self.wait > 0 {
+            self.wait -= 1;
             return 0.0;
         }
         let t = self.t as f64;
@@ -296,7 +317,7 @@ impl Burst {
         } else if t < self.attack_n + 1.0 {
             1.0
         } else {
-            self.env * self.decay_k
+            self.env * self.k
         };
         self.t += 1;
         // xorshift64*, top 53 bits to [-1, 1).

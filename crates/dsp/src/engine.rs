@@ -3,6 +3,7 @@
 
 use crate::body::{Body, Burst};
 use crate::bridge::Bridge;
+use crate::fd::xorshift;
 use crate::gesture::{BridgeForce, CoreParam, Gesture, OPEN_HZ, STRINGS, StringCore, Tunable};
 use crate::interp::{InterpParams, Interpreter, MidiEvent, PedalMode};
 use crate::switch::Switch;
@@ -49,10 +50,12 @@ pub enum Param {
     PluckDir,
     /// Tension modulation amount 0..1 (finite-difference core only; 0 = linear string).
     TensionMod,
+    /// How much one pluck differs from the next, 0..1 (core 2 only).
+    PluckVariation,
 }
 
 impl Param {
-    pub const ALL: [Param; 18] = [
+    pub const ALL: [Param; 19] = [
         Param::GainDb,
         Param::BodyAmount,
         Param::Decay,
@@ -71,6 +74,7 @@ impl Param {
         Param::Interference,
         Param::PluckDir,
         Param::TensionMod,
+        Param::PluckVariation,
     ];
 
     pub fn name(self) -> &'static str {
@@ -93,6 +97,7 @@ impl Param {
             Param::Interference => "fbi",
             Param::PluckDir => "pluckdir",
             Param::TensionMod => "tmod",
+            Param::PluckVariation => "pluck_var",
         }
     }
 
@@ -111,6 +116,8 @@ pub const DEFAULT_CORE: u32 = 0;
 pub const DEFAULT_FBI: f64 = crate::fd::FBI_DEFAULT;
 pub const DEFAULT_PLUCK_DIR: f64 = crate::fd::PLUCK_DIR_DEFAULT;
 pub const DEFAULT_TMOD: f64 = crate::fd::TMOD_DEFAULT;
+/// Default pluck variation: none, until the owner has heard it.
+pub const DEFAULT_PLUCK_VAR: f64 = 0.0;
 
 const MAX_PENDING: usize = 1024;
 const SMOOTH_S: f64 = 0.02;
@@ -138,6 +145,46 @@ const COUPLED_TRIM: f64 = 1.05;
 /// recordings have a burst at 200 Hz to 2.5 kHz that is gone by 60 ms and is no partial.
 const KNOCK_N: f64 = 1.0;
 const KNOCK_S: f64 = 0.001;
+/// What the pluck variation control adds at 1 to the knock and the finger noise, each times a
+/// random number in -1..1 of its own: levels in dB, natural logs of the knock's length and the
+/// noise's decay, the knock's direction on the bridge (radians), the second and third harmonic
+/// of its shape (over the first), and the latest start of the noise in seconds.
+const VARY_KNOCK_DB: f64 = 5.0;
+const VARY_KNOCK_LEN: f64 = 0.7;
+const VARY_KNOCK_DIR: f64 = 0.8;
+const VARY_KNOCK_SHAPE: f64 = 0.7;
+const VARY_NOISE_DB: f64 = 6.0;
+const VARY_NOISE_DECAY: f64 = 0.6;
+const VARY_NOISE_DELAY_S: f64 = 0.004;
+const FINGER_SEED: u64 = 0xa076_1d64_78bd_642f;
+
+/// One knock: a sine cycle, or with variation a sum of three, so it always starts, ends and
+/// averages at zero.
+#[derive(Clone, Copy, Default)]
+struct Knock {
+    /// Samples since it began, and its length in samples (0 = not sounding).
+    t: f64,
+    len: f64,
+    /// Newtons on each axis, and the second and third harmonic over the first.
+    amp: [f64; 2],
+    shape: [f64; 2],
+}
+
+impl Knock {
+    #[inline]
+    fn tick(&mut self) -> [f64; 2] {
+        if self.t >= self.len {
+            return [0.0; 2];
+        }
+        let x = std::f64::consts::TAU * (self.t / self.len);
+        self.t += 1.0;
+        let mut y = x.sin();
+        if self.shape != [0.0; 2] {
+            y += self.shape[0] * (2.0 * x).sin() + self.shape[1] * (3.0 * x).sin();
+        }
+        self.amp.map(|a| a * y)
+    }
+}
 
 /// Interpreter + one string core per string + body. No allocation after [`Engine::prepare`].
 ///
@@ -150,8 +197,11 @@ pub struct Engine<C: StringCore + Tunable = Switch> {
     body: Body,
     /// The body of core 2, which the strings drive and which moves them back.
     bridge: Bridge,
-    /// The knock now sounding: samples since it began, pluck force.
-    knock: (u32, f64),
+    /// The knock now sounding.
+    knock: Knock,
+    /// Pluck variation amount and the random numbers behind it (unused at 0).
+    variation: f64,
+    rng: u64,
     coupled: bool,
     /// One finger-noise burst per string, started by that string's plucks.
     bursts: [Burst; STRINGS],
@@ -190,7 +240,9 @@ impl<C: StringCore + Tunable> Engine<C> {
             cores,
             body: Body::default(),
             bridge: Bridge::default(),
-            knock: (0, 0.0),
+            knock: Knock::default(),
+            variation: DEFAULT_PLUCK_VAR,
+            rng: FINGER_SEED,
             coupled: false,
             bursts: [Burst::default(); STRINGS],
             sample_rate: 0.0,
@@ -245,7 +297,7 @@ impl<C: StringCore + Tunable> Engine<C> {
         self.body.reset();
         self.bridge.reset();
         self.bursts.iter_mut().for_each(Burst::reset);
-        self.knock = (0, 0.0);
+        self.knock = Knock::default();
         self.now = 0;
         self.next_due = None;
         self.n_pending = 0;
@@ -254,6 +306,7 @@ impl<C: StringCore + Tunable> Engine<C> {
         self.body.set_amount(self.body_amt);
         self.dc_x1 = 0.0;
         self.dc_y1 = 0.0;
+        self.rng = FINGER_SEED;
         self.last_off = None;
     }
 
@@ -287,7 +340,28 @@ impl<C: StringCore + Tunable> Engine<C> {
                     gain *= (force as f64)
                         .max(1e-3)
                         .powf(1.0 - crate::body::BURST_FORCE_EXP);
-                    self.knock = (0, force as f64);
+                    self.knock = Knock {
+                        t: 0.0,
+                        len: KNOCK_S * self.sample_rate,
+                        amp: [KNOCK_N * force as f64, 0.0],
+                        shape: [0.0; 2],
+                    };
+                    if self.variation > 0.0 {
+                        let a = self.variation;
+                        let mut r = || a * xorshift(&mut self.rng);
+                        let db = |x: f64| 10f64.powf(x / 20.0);
+                        let k = &mut self.knock;
+                        k.len *= (VARY_KNOCK_LEN * r()).exp();
+                        let (y, x) = (VARY_KNOCK_DIR * r()).sin_cos();
+                        let n = k.amp[0] * db(VARY_KNOCK_DB * r());
+                        k.amp = [n * x, n * y];
+                        k.shape = [VARY_KNOCK_SHAPE * r(), VARY_KNOCK_SHAPE * r()];
+                        let gain = gain * db(VARY_NOISE_DB * r());
+                        let decay = (VARY_NOISE_DECAY * r()).exp();
+                        let delay = VARY_NOISE_DELAY_S * r().abs();
+                        self.bursts[s].start_varied(force as f64, gain, delay, decay);
+                        return;
+                    }
                 }
                 self.bursts[s].start_with_gain(force as f64, gain);
             }
@@ -354,18 +428,22 @@ impl<C: StringCore + Tunable> Engine<C> {
                     self.bridge.reset();
                     self.body.reset();
                     self.bursts.iter_mut().for_each(Burst::reset);
-                    self.knock = (0, 0.0);
+                    self.knock = Knock::default();
                     self.dc_x1 = 0.0;
                     self.dc_y1 = 0.0;
                 }
                 self.cores.iter_mut().for_each(|c| c.select_core(i));
                 return;
             }
-            Param::Interference | Param::PluckDir | Param::TensionMod => {
+            Param::Interference | Param::PluckDir | Param::TensionMod | Param::PluckVariation => {
                 let cp = match p {
                     Param::Interference => CoreParam::Interference,
                     Param::PluckDir => CoreParam::PluckDir,
-                    _ => CoreParam::TensionMod,
+                    Param::TensionMod => CoreParam::TensionMod,
+                    _ => {
+                        self.variation = v.clamp(0.0, 1.0);
+                        CoreParam::PluckVariation
+                    }
                 };
                 self.cores.iter_mut().for_each(|c| c.set_core_param(cp, v));
                 return;
@@ -443,16 +521,9 @@ impl<C: StringCore + Tunable> Engine<C> {
                     f[1] += b.parallel;
                 }
                 // The hand's knock on the bridge as the string leaves the finger.
-                let (t, a) = &mut self.knock;
-                if *a > 0.0 {
-                    let x = *t as f64 / (KNOCK_S * self.sample_rate);
-                    if x < 1.0 {
-                        f[0] += KNOCK_N * *a * (std::f64::consts::TAU * x).sin();
-                        *t += 1;
-                    } else {
-                        *a = 0.0;
-                    }
-                }
+                let k = self.knock.tick();
+                f[0] += k[0];
+                f[1] += k[1];
                 s = self.bridge.tick(f);
             } else {
                 for c in self.cores.iter_mut() {
@@ -483,7 +554,7 @@ impl<C: StringCore + Tunable> Engine<C> {
                 self.body.reset();
                 self.bridge.reset();
                 self.bursts.iter_mut().for_each(Burst::reset);
-                self.knock = (0, 0.0);
+                self.knock = Knock::default();
                 self.dc_x1 = 0.0;
                 self.dc_y1 = 0.0;
                 v = 0.0;

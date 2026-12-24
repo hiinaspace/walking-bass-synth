@@ -259,3 +259,82 @@ fn output_does_not_depend_on_block_size() {
     assert_eq!(go(64), go(1));
     assert_eq!(go(64), go(777));
 }
+
+/// Eight plucks of one note, each from a string at rest, and the end of a long tail.
+fn eight_plucks(e: &mut Engine) -> (Vec<Vec<f32>>, Vec<f32>) {
+    let damp = |amount: f32| Gesture::Damp {
+        string: 0,
+        amount,
+        time_s: 0.02,
+    };
+    let notes = (0..8)
+        .map(|_| {
+            e.apply_gesture(&damp(0.0));
+            e.apply_gesture(&pluck(0, 0.8));
+            let x = run(e, 0.1);
+            e.apply_gesture(&damp(4.0));
+            run(e, 1.5);
+            x
+        })
+        .collect();
+    let x = run(e, 25.0);
+    (notes, x[x.len() - 1000..].to_vec())
+}
+
+/// Spread (standard deviation, dB) of the energy above the low partials in the first 15 ms.
+fn onset_spread(notes: &[Vec<f32>]) -> f64 {
+    let db: Vec<f64> = notes
+        .iter()
+        .map(|x| {
+            let d: Vec<f32> = x[..720].windows(2).map(|w| w[1] - w[0]).collect();
+            20.0 * rms(&d).log10()
+        })
+        .collect();
+    let m = db.iter().sum::<f64>() / db.len() as f64;
+    (db.iter().map(|v| (v - m).powi(2)).sum::<f64>() / db.len() as f64).sqrt()
+}
+
+#[test]
+fn pluck_variation_makes_plucks_differ_and_repeats_after_reset() {
+    let with = |v: f64| {
+        let mut e = coupled(48_000.0);
+        e.set_param(Param::PluckVariation, v);
+        let first = eight_plucks(&mut e);
+        e.reset();
+        assert_eq!(
+            first,
+            eight_plucks(&mut e),
+            "amount {v}: not the same after a reset"
+        );
+        assert!(
+            first.1.iter().all(|&v| v == 0.0),
+            "amount {v}: never silent"
+        );
+        onset_spread(&first.0)
+    };
+    let (none, full) = (with(0.0), with(1.0));
+    assert!(
+        full > 2.0 * none,
+        "spread {none:.2} dB at 0, {full:.2} at 1"
+    );
+}
+
+/// Hard plucks on every string at the extremes of the controls stay bounded and end.
+#[test]
+fn pluck_variation_is_stable() {
+    for fs in [44_100.0, 96_000.0] {
+        let mut e = coupled(fs);
+        e.set_param(Param::PluckVariation, 1.0);
+        e.set_param(Param::Interference, 1.0);
+        for i in 0..80u32 {
+            e.set_param(Param::PluckPos, if i % 2 == 0 { 0.02 } else { 0.5 });
+            e.apply_gesture(&pluck((i % 4) as u8, 1.0));
+            assert!(
+                run(&mut e, 0.06)
+                    .iter()
+                    .all(|v| v.is_finite() && v.abs() <= 1.0)
+            );
+        }
+        assert_eq!(e.nan_resets(), 0);
+    }
+}

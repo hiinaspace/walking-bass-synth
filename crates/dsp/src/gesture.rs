@@ -123,6 +123,8 @@ pub enum CoreParam {
     PluckDir,
     /// Tension modulation (Kirchhoff-Carrier) amount 0..1 (0 = linear string).
     TensionMod,
+    /// How much one pluck differs from the next, 0..1 (coupled string only).
+    PluckVariation,
 }
 
 /// A string core with tunable knobs.

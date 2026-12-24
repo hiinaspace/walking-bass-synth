@@ -78,6 +78,9 @@ pub struct WalkingBassParams {
     /// Tension modulation amount (finite-difference model only).
     #[id = "tmod"]
     pub tmod: FloatParam,
+    /// How much one pluck differs from the next (string-and-body model only).
+    #[id = "pluckvar"]
+    pub pluck_var: FloatParam,
 }
 
 fn pedal_param(m: dsp::PedalMode) -> PedalModeParam {
@@ -151,17 +154,16 @@ impl Default for WalkingBassParams {
                 0.03,
                 3.0,
             ),
-            pluck_pos: percent(
-                FloatParam::new(
-                    "Pluck position",
-                    ip.pluck_pos,
-                    FloatRange::Linear {
-                        min: 0.05,
-                        max: 0.5,
-                    },
-                )
-                .with_smoother(SmoothingStyle::Linear(30.0)),
-            ),
+            // Read once per pluck, so not smoothed: a modulator that moves with the note must
+            // reach that note's own pluck.
+            pluck_pos: percent(FloatParam::new(
+                "Pluck position",
+                ip.pluck_pos,
+                FloatRange::Linear {
+                    min: 0.05,
+                    max: 0.5,
+                },
+            )),
             legato_vel: IntParam::new(
                 "Legato max velocity",
                 ip.legato_max_vel.round() as i32,
@@ -221,6 +223,11 @@ impl Default for WalkingBassParams {
             fbi: unit_percent("Fingerboard interference", dsp::engine::DEFAULT_FBI),
             pluck_dir: unit_percent("Pluck direction (to board)", dsp::engine::DEFAULT_PLUCK_DIR),
             tmod: unit_percent("Tension modulation", dsp::engine::DEFAULT_TMOD),
+            pluck_var: percent(FloatParam::new(
+                "Pluck variation",
+                dsp::engine::DEFAULT_PLUCK_VAR as f32,
+                FloatRange::Linear { min: 0.0, max: 1.0 },
+            )),
         }
     }
 }
@@ -273,7 +280,7 @@ impl WalkingBass {
             (Param::BodyAmount, step(&p.body)),
             (Param::Decay, step(&p.decay)),
             (Param::Brightness, step(&p.brightness)),
-            (Param::PluckPos, step(&p.pluck_pos)),
+            (Param::PluckPos, p.pluck_pos.value() as f64),
             (Param::LegatoVel, p.legato_vel.value() as f64),
             (Param::SlideScale, p.slide_scale.value() as f64),
             (Param::ReleaseVelDepth, p.release_depth.value() as f64),
@@ -300,6 +307,7 @@ impl WalkingBass {
             (Param::Interference, step(&p.fbi)),
             (Param::PluckDir, step(&p.pluck_dir)),
             (Param::TensionMod, step(&p.tmod)),
+            (Param::PluckVariation, p.pluck_var.value() as f64),
         ];
         for (param, v) in values {
             let i = param_index(param);
@@ -529,6 +537,7 @@ impl ClapPlugin for WalkingBass {
                 page.add_param(&p.fbi);
                 page.add_param(&p.pluck_dir);
                 page.add_param(&p.tmod);
+                page.add_param(&p.pluck_var);
             });
         });
     }

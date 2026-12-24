@@ -18,6 +18,8 @@ real plucked notes and on renders. Audio and results live in `cache/r6/gates/` (
 9. `python -m gates.attack <label> ...`: attack, early pitch and click.
 10. `python -m gates.bodytable ...`: writes `crates/dsp/src/bridge_modes.rs`.
 11. `python -m gates.line`: the walking line as MIDI, and assembled from recorded notes.
+12. `python -m gates.sameness schedule`, then `measure <label> ...`: how alike repeated plucks are,
+    beside recorded repeats. Render the schedules with `render <case>.mid <label>.wav --auto <case>.auto`.
 
 Core 2's constants were set by a closed loop on these numbers. The script is `gates/tune.py` in
 commit f0da574. It cannot run as it stands: it set the constants through debug hooks in the core

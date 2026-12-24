@@ -224,6 +224,8 @@ The first round-5 build failed its check. This section describes the second buil
 
 **Pitch.** On a rigid bridge the string is within 1 cent. The moving bridge pulls notes near a body resonance, by up to 17 cents (string A, semitone 15); the recorded bass scatters by -14 to +33. The 3-cent rule does not apply to this core.
 
+**Pluck variation (`pluck_var`, plugin id `pluckvar`, default 0).** Each pluck draws its own finger width, release and pull time, position and angle, knock length, level, direction and shape, and finger-noise level, decay and start. The draws are seeded, so a render repeats. Without it, four plucks of one note at one velocity differ by 1.8 dB over the first 50 ms above 500 Hz (`gates.sameness`); recorded repeats differ by 6.7 dB (Sneakybass) and 4.2 dB (VSCO, six notes only). A player's spread of velocity and pluck position brings the synth to 3.0 dB, the control to 4.1 at 0.5 and 6.2 at 1. The ranges were set once and not fitted; the gates of round 6 still pass at 1. Pluck position and variation are read once per pluck and are not smoothed in the plugin, so a host modulator that moves at note-on reaches that note.
+
 **Controls that do nothing here:** body amount and tension modulation.
 
 **Level.** `COUPLED_GAIN_DB` evens the notes two thirds of the way to equal loudness.
