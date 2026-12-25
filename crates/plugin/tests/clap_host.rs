@@ -219,6 +219,7 @@ fn dsp_reference(n: usize) -> Vec<f32> {
     let mut e = dsp::Engine::default();
     e.prepare(SR);
     e.set_param(dsp::Param::Humanize, dsp::engine::HUMANIZE_LIVE); // the plugin's default
+    e.set_param(dsp::Param::Core, 2.0); // and its default model, "String and body"
     let to_dsp = |ev: &Ev| -> dsp::MidiEvent {
         match ev {
             Ev::Note(n) if n.header.type_ == CLAP_EVENT_NOTE_ON => dsp::MidiEvent::NoteOn {

@@ -240,7 +240,7 @@ It works only while Humanize is above 0, so one control turns off everything ran
 
 ## Engine (`dsp::engine`)
 
-`Engine<C: StringCore + Tunable = Switch>` owns the interpreter, four cores (string `s` prepared at `OPEN_HZ[s]`) and the body. Each gesture goes to the core of its string. Every sample the four bridge forces are summed, in a fixed order, into the body's single input as `parallel + BODY_NORMAL_WEIGHT * normal`. The weight stays 1.0 until the body models both directions. The default core, `Switch`, holds the waveguide and the FD string. The parameter `core` (0 = waveguide, the default; 1 = finite difference; 2 = string and body) selects between them through `Tunable::select_core`, and can be switched while playing. In the plugin it is the "String model" parameter, stable id `core`. In `render` it is `--set core=1`.
+`Engine<C: StringCore + Tunable = Switch>` owns the interpreter, four cores (string `s` prepared at `OPEN_HZ[s]`) and the body. Each gesture goes to the core of its string. Every sample the four bridge forces are summed, in a fixed order, into the body's single input as `parallel + BODY_NORMAL_WEIGHT * normal`. The weight stays 1.0 until the body models both directions. The default core, `Switch`, holds the waveguide and the FD string. The parameter `core` (0 = waveguide, the default; 1 = finite difference; 2 = string and body) selects between them through `Tunable::select_core`, and can be switched while playing. In the plugin it is the "String model" parameter, stable id `core`, and defaults to 2, "String and body"; the engine and `render` keep 0. In `render` it is `--set core=1`.
 
 ## Interpreter (`dsp::interp`)
 

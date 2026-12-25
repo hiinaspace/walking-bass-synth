@@ -217,14 +217,8 @@ impl Default for WalkingBassParams {
             )
             .with_unit(" st"),
             log_midi: BoolParam::new("Log MIDI", true),
-            core: EnumParam::new(
-                "String model",
-                if dsp::engine::DEFAULT_CORE == 1 {
-                    CoreParam::FiniteDifference
-                } else {
-                    CoreParam::Waveguide
-                },
-            ),
+            // The owner's choice by ear. The engine and `render` keep `DEFAULT_CORE`.
+            core: EnumParam::new("String model", CoreParam::Coupled),
             fbi: unit_percent("Fingerboard interference", dsp::engine::DEFAULT_FBI),
             pluck_dir: unit_percent("Pluck direction (to board)", dsp::engine::DEFAULT_PLUCK_DIR),
             tmod: unit_percent("Tension modulation", dsp::engine::DEFAULT_TMOD),
